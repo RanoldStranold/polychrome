@@ -1,0 +1,39 @@
+# Gradle
+.gradle/
+build/
+out/
+classes/
+bin/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.settings/
+.vscode/
+.classpath
+.project
+*.launch
+
+# Workspace
+run/
+repos/
+runs/
+
+logs/
+
+# Tests and test blocks (local only)
+src/gametest/
+src/packtest/
+src/test/
+src/testblocks/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local notes and reference sources
+R&D/
+docs/

@@ -1,0 +1,22 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.ranold.polychrome.mixin",
+  "plugin": "net.ranold.polychrome.PolychromeMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [],
+  "client": [
+    "MixinClientChunkCache",
+    "MixinClientPacketListener",
+    "MixinLevelChunk",
+    "MixinShaderChunkRenderer",
+    "MixinSodiumShaderLoader",
+    "MixinSodiumWorldRenderer"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}

@@ -1,0 +1,307 @@
+plugins {
+    id 'java-library'
+    id 'idea'
+    id 'net.neoforged.moddev' version '2.0.141'
+    id 'me.modmuss50.mod-publish-plugin' version '2.2.1'
+}
+
+version = mod_version
+group = mod_group_id
+
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven { url = "https://api.modrinth.com/maven" }
+        }
+        filter { includeGroup "maven.modrinth" }
+    }
+}
+
+base {
+    archivesName = "Polychrome"
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+// dev-only rainbow light blocks; adds blocks, so never in the client-only jar
+sourceSets {
+    // plain logic tests use the game's libraries (fastutil, gson)
+    test {
+        compileClasspath += main.compileClasspath
+        runtimeClasspath += main.compileClasspath
+    }
+    testblocks {
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
+    // dev-only scripted client tests (gametest/api is a small stand-in for fabric's client game test api)
+    gametest {
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output + testblocks.output
+    }
+    // dev-only resource pack test suite, same runner
+    packtest {
+        compileClasspath += gametest.compileClasspath + gametest.output
+        runtimeClasspath += gametest.runtimeClasspath + gametest.output
+    }
+}
+
+neoForge {
+    version = project.neo_version
+
+    parchment {
+        mappingsVersion = project.parchment_mappings_version
+        minecraftVersion = project.parchment_minecraft_version
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+        polychrome_testblocks {
+            sourceSet(sourceSets.testblocks)
+        }
+        polychrome_gametest {
+            sourceSet(sourceSets.gametest)
+        }
+        polychrome_packtest {
+            sourceSet(sourceSets.packtest)
+        }
+    }
+
+    runs {
+        client {
+            client()
+            gameDirectory = project.file('run')
+            sourceSet = sourceSets.testblocks
+            loadedMods = [mods."${mod_id}", mods.polychrome_testblocks]
+        }
+        // feature check: runs src/gametest/resources/polychrome-gametests.txt (or gametest-only.txt in the run folder), quits
+        gameTest {
+            client()
+            gameDirectory = project.file('build/run/gameTest')
+            sourceSet = sourceSets.gametest
+            loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
+            systemProperty 'polychrome.gametest', 'true'
+        }
+        // sable sub-level checks: src/gametest/resources/polychrome-sabletests.txt, the only test run with sable
+        sableTest {
+            client()
+            gameDirectory = project.file('build/run/sableTest')
+            sourceSet = sourceSets.gametest
+            loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
+            systemProperty 'polychrome.gametest', 'true'
+            systemProperty 'polychrome.gametest.list', 'polychrome-sabletests.txt'
+        }
+        // distant horizons checks: src/gametest/resources/polychrome-dhtests.txt, the only test run with distant horizons
+        dhTest {
+            client()
+            gameDirectory = project.file('build/run/dhTest')
+            sourceSet = sourceSets.gametest
+            loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
+            systemProperty 'polychrome.gametest', 'true'
+            systemProperty 'polychrome.gametest.list', 'polychrome-dhtests.txt'
+        }
+        // resource pack suite: src/packtest/resources/polychrome-packtests.txt, fresh run folder each time
+        packTest {
+            client()
+            gameDirectory = project.file('build/run/packTest')
+            sourceSet = sourceSets.packtest
+            loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest, mods.polychrome_packtest]
+            systemProperty 'polychrome.gametest', 'true'
+            systemProperty 'polychrome.gametest.list', 'polychrome-packtests.txt'
+        }
+    }
+}
+
+configurations {
+    // dev run mods, copied into run/mods
+    devMods { transitive = false }
+    // mods whose classes sit in jars inside their jar (sodium, lambdynamiclights, sable's companion and veil)
+    nestedCompile { transitive = false }
+    // extra mods for the sable run only, so the other runs stay comparable with 26.3
+    sableMods { transitive = false }
+    // dev client only, for play testing (no test run loads them)
+    playMods { transitive = false }
+    // distant horizons, for the dev client and the dhTest run
+    dhMods { transitive = false }
+}
+
+// compiler needs the inner jars. two levels: lambdynamiclights nests its api again
+// lambdynamiclights' non-neoforge inner jars are the fabric build, sable's physics jar is not needed
+def nestedOuter = tasks.register('nestedOuter', Sync) {
+    from({ configurations.nestedCompile.files.collect { zipTree(it).matching {
+        include 'META-INF/jarjar/*.jar', 'META-INF/jars/*neoforge*.jar'
+        exclude '**/*rapier*', '**/veil-*4.3.2*'
+    } } })
+    eachFile { path = name }
+    includeEmptyDirs = false
+    into layout.buildDirectory.dir('nested-outer')
+}
+def nestedJars = tasks.register('nestedJars', Sync) {
+    dependsOn nestedOuter
+    from(layout.buildDirectory.dir('nested-outer'))
+    from({ fileTree(layout.buildDirectory.dir('nested-outer')).files.collect { zipTree(it).matching { include 'META-INF/jars/*mojmap.jar', 'META-INF/jarjar/glsl-processor*.jar' } } })
+    eachFile { path = name }
+    includeEmptyDirs = false
+    into layout.buildDirectory.dir('nested-jars')
+}
+
+dependencies {
+    // Modrinth version ids. Sodium 0.8.15, Sable 2.0.6, LambDynamicLights 4.8.12
+    nestedCompile "maven.modrinth:sodium:npJ9iftz"
+    nestedCompile "maven.modrinth:lambdynamiclights:bOIG2u1l"
+    nestedCompile "maven.modrinth:sable:fg9dTRz9"
+    // veil 4.6.0: sodium 0.8.15 refuses sable's bundled 4.3.2; 4.5.3 (glsl-processor 0.3.0) breaks every shader
+    nestedCompile "maven.modrinth:veil:MI5M3dWo"
+    compileOnly fileTree(layout.buildDirectory.dir('nested-jars')) { builtBy nestedJars }
+    compileOnly "maven.modrinth:sable:fg9dTRz9"
+    compileOnly "maven.modrinth:veil:MI5M3dWo"
+    sableMods "maven.modrinth:sable:fg9dTRz9"
+    sableMods "maven.modrinth:veil:MI5M3dWo"
+    // create 6.0.10 (ponder, flywheel, registrate inside), create aeronautics 1.3.3 (needs create and sable)
+    playMods "maven.modrinth:create:UjX6dr61"
+    playMods "maven.modrinth:create-aeronautics:demX2roU"
+    // distant horizons 3.4.1: optional compat, compiled against its jar (api inside)
+    compileOnly "maven.modrinth:distanthorizons:BoqqUsRP"
+    dhMods "maven.modrinth:distanthorizons:BoqqUsRP"
+
+    devMods "maven.modrinth:sodium:npJ9iftz"
+    devMods "maven.modrinth:lambdynamiclights:bOIG2u1l"
+    // chunky 1.4.23: pregenerates the performance and frame cost worlds
+    devMods "maven.modrinth:chunky:LuFhm4eU"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher:1.11.4"
+}
+
+tasks.register('syncDevMods', Sync) {
+    from configurations.devMods
+    // the dev client plays with sable too (test runs other than sableTest stay without it)
+    from configurations.sableMods
+    from configurations.playMods
+    from configurations.dhMods
+    into file('run/mods')
+}
+tasks.matching { it.name == 'runClient' }.configureEach { dependsOn 'syncDevMods' }
+
+// feature check and pack suite share the runner: results file is the verdict, the game can crash natively on
+// shutdown after writing it
+[gameTest: file('build/run/gameTest'), packTest: file('build/run/packTest'), sableTest: file('build/run/sableTest'), dhTest: file('build/run/dhTest')].each { name, dir ->
+    def cap = name.capitalize()
+    tasks.register("sync${cap}Mods", Sync) {
+        from configurations.devMods
+        if (name == 'sableTest') {
+            from configurations.sableMods
+        }
+        if (name == 'dhTest') {
+            from configurations.dhMods
+        }
+        into new File(dir, 'mods')
+    }
+    tasks.matching { it.name == "run${cap}" }.configureEach {
+        dependsOn "sync${cap}Mods"
+        ignoreExitValue = true
+        doFirst {
+            new File(dir, 'polychrome-gametest-results.txt').delete()
+            new File(dir, 'screenshots').deleteDir()
+            // fresh worlds each run, like fabric's test runs
+            new File(dir, 'saves').deleteDir()
+            if (name == 'packTest') {
+                new File(dir, 'resourcepacks').deleteDir()
+            }
+        }
+        doLast {
+            def results = new File(dir, 'polychrome-gametest-results.txt')
+            if (!results.exists()) {
+                throw new GradleException("no ${name} results (game crashed before the end?)")
+            }
+            def lines = results.readLines()
+            lines.each { println it }
+            if (lines.any { it.startsWith('FAIL') } || !lines.any { it.startsWith('DONE') }) {
+                throw new GradleException("${name} failed")
+            }
+        }
+    }
+}
+
+test {
+    useJUnitPlatform()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('processResources', ProcessResources) {
+    var replaceProperties = [
+        minecraft_version: minecraft_version,
+        minecraft_version_range: minecraft_version_range,
+        neo_version: neo_version,
+        neo_version_range: neo_version_range,
+        loader_version_range: loader_version_range,
+        mod_id: mod_id,
+        mod_name: mod_name,
+        mod_license: mod_license,
+        mod_version: mod_version,
+        mod_authors: mod_authors,
+        mod_description: mod_description
+    ]
+    inputs.properties replaceProperties
+    from("src/main/templates") {
+        include 'META-INF/neoforge.mods.toml'
+        expand replaceProperties
+    }
+}
+
+tasks.named('jar', Jar) {
+    archiveFileName = "Polychrome-${project.mod_version}-${project.minecraft_version}.jar"
+    from("LICENSE.txt") {
+        rename { "${it}_Polychrome" }
+    }
+}
+
+if (file('local.gradle').exists()) {
+    apply from: 'local.gradle'
+}
+
+idea {
+    module {
+        downloadSources = true
+    }
+}
+
+// release upload: ./gradlew publishModrinth, into the same Modrinth project as 26.3. version shown without
+// -ALPHA/-BETA, the tag sets the release type. token in ~/.gradle/gradle.properties; without it this is a dry run
+def releaseTag = mod_version.find(/(?i)-(alpha|beta)$/)
+def releaseNumber = releaseTag ? mod_version - releaseTag : mod_version
+def changelogFile = "R&D/changelog/changelog-${mod_version}.md"
+
+publishMods {
+    file = tasks.named('jar', Jar).flatMap { it.archiveFile }
+    version = "${releaseNumber}+${minecraft_version}"
+    displayName = "POLYCHROME-${mod_version}-${minecraft_version}"
+    type = releaseTag?.toLowerCase() == '-alpha' ? ALPHA : releaseTag?.toLowerCase() == '-beta' ? BETA : STABLE
+    changelog = providers.fileContents(layout.projectDirectory.file(changelogFile)).asText
+    modLoaders.add('neoforge')
+    // -PdryRun: check what would go up without uploading
+    dryRun = !providers.gradleProperty('modrinthToken').isPresent() || providers.gradleProperty('dryRun').isPresent()
+
+    modrinth {
+        accessToken = providers.gradleProperty('modrinthToken')
+        projectId = 'iBKxGrn1'
+        minecraftVersions.add(minecraft_version)
+        requires('sodium')
+        optional('lambdynamiclights', 'sable')
+    }
+}
+
+tasks.matching { it.name in ['publishMods', 'publishModrinth'] }.configureEach {
+    def version = mod_version
+    doFirst {
+        if (version.contains('DEV')) {
+            throw new GradleException("refusing to publish dev build ${version}")
+        }
+    }
+}
