@@ -22,14 +22,14 @@ public final class Rgb9e5 {
             return 0;
         }
         int exponent = Math.max(-EXPONENT_BIAS - 1, Math.getExponent(max)) + 1 + EXPONENT_BIAS;
-        double scale = Math.pow(2, exponent - EXPONENT_BIAS - MANTISSA_BITS);
+        double scale = Math.scalb(1.0, exponent - EXPONENT_BIAS - MANTISSA_BITS);
         if ((int) Math.floor(max / scale + 0.5) == 1 << MANTISSA_BITS) {
             exponent++;
             scale *= 2;
         }
         if (exponent > MAX_EXPONENT) {
             exponent = MAX_EXPONENT;
-            scale = Math.pow(2, exponent - EXPONENT_BIAS - MANTISSA_BITS);
+            scale = Math.scalb(1.0, exponent - EXPONENT_BIAS - MANTISSA_BITS);
         }
         int rm = Math.min(511, (int) Math.floor(r / scale + 0.5));
         int gm = Math.min(511, (int) Math.floor(g / scale + 0.5));
@@ -41,7 +41,7 @@ public final class Rgb9e5 {
     }
 
     public static float[] unpack(int packed) {
-        double scale = Math.pow(2, (packed >>> 27) - EXPONENT_BIAS - MANTISSA_BITS);
+        double scale = Math.scalb(1.0, (packed >>> 27) - EXPONENT_BIAS - MANTISSA_BITS);
         return new float[]{
                 (float) ((packed & 511) * scale),
                 (float) (((packed >>> 9) & 511) * scale),

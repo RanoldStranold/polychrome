@@ -3,5 +3,7 @@
   "key.polychrome.benchmark": "Measure colored lighting cost (dev)",
   "polychrome.options.title": "Polychrome",
   "polychrome.options.enabled": "Colored Lighting",
-  "polychrome.options.enabled.tooltip": "Colors block light by the color it gives off. Torches are warm, soul fire is blue and so on. Does not change brightness. Off shows plain, vanilla light."
+  "polychrome.options.enabled.tooltip": "Colors block light by the color it gives off. Torches are warm, soul fire is blue and so on. Does not change brightness. Off shows plain, vanilla light.",
+  "polychrome.warning.mesh_sync": "Polychrome does not support this Sodium version (%s) for held light sync. Held lights may flash uncolored for a frame when they go out.",
+  "polychrome.warning.mesh_sync_vanilla": "Polychrome could not follow this Minecraft version's chunk rendering. Lights may flash uncolored for a frame when they change."
 }

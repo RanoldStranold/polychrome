@@ -8,6 +8,7 @@ layout(binding = 9, std430) readonly restrict buffer CL_FarColors {
 
 // block in front of the quad's face, set in setupQuad
 ivec3 cl_quadBlock = ivec3(0);
+uint cl_quadLevel = 0u;
 
 ivec3 cl_faceBlock(ivec3 lodPos, uint lodLevel, vec3 voxel, uint face) {
     int size = 1 << lodLevel;
@@ -18,41 +19,59 @@ ivec3 cl_faceBlock(ivec3 lodPos, uint lodLevel, vec3 voxel, uint face) {
     return start + ivec3(size / 2) + normal * size;
 }
 
-uint cl_farHash(uint lo, uint hi) {
-    uint h = lo * 0x9E3779B1u ^ hi * 0x85EBCA77u;
-    h ^= h >> 15;
-    h *= 0x2C1B3C6Du;
-    h ^= h >> 12;
-    return h;
-}
-
 vec3 cl_farDecode(uint bits) {
     float scale = exp2(float(bits >> 27u) - 24.0);
     return vec3(float(bits & 511u), float((bits >> 9u) & 511u), float((bits >> 18u) & 511u)) * scale;
 }
 
-// start of a section's 8 cells in cl_far, 0xFFFFFFFF if not in the table
+// start of a section's 8 cells in cl_far, 0xFFFFFFFF if not on the GPU.
+// ring of 512 x 512 columns from int 8, data from 8 + 512 * 512 * 4
 uint cl_farSection(ivec3 s) {
-    uint mask = cl_far[0];
-    uint lo = (uint(s.y) & 0xFFFFFu) | ((uint(s.z) & 0xFFFu) << 20);
-    uint hi = ((uint(s.z) >> 12) & 0x3FFu) | ((uint(s.x) & 0x3FFFFFu) << 10);
-    uint i = cl_farHash(lo, hi) & mask;
-    for (int probe = 0; probe < 64; probe++) {
-        uint e = 4u + i * 3u;
-        uint slot = cl_far[e + 2u];
-        if (slot == 0xFFFFFFFFu) {
+    uint bit = uint(s.y - int(cl_far[0]));
+    if (bit >= 64u) {
+        return 0xFFFFFFFFu;
+    }
+    uint e = 8u + ((uint(s.z & 511) << 9) | uint(s.x & 511)) * 4u;
+    if (cl_far[e + 3u] != ((uint(s.x) & 0xFFFFu) | (uint(s.z) << 16))) {
+        return 0xFFFFFFFFu;
+    }
+    uint lo = cl_far[e + 1u];
+    uint rank;
+    if (bit < 32u) {
+        if (((lo >> bit) & 1u) == 0u) {
             return 0xFFFFFFFFu;
         }
-        if (cl_far[e] == lo && cl_far[e + 1u] == hi) {
-            return cl_far[3] + slot * 8u;
+        rank = uint(bitCount(lo & ((1u << bit) - 1u)));
+    } else {
+        uint hi = cl_far[e + 2u];
+        uint b = bit - 32u;
+        if (((hi >> b) & 1u) == 0u) {
+            return 0xFFFFFFFFu;
         }
-        i = (i + 1u) & mask;
+        rank = uint(bitCount(lo) + bitCount(hi & ((1u << b) - 1u)));
     }
-    return 0xFFFFFFFFu;
+    return 1048584u + (cl_far[e] + rank) * 8u;
 }
 
 // white if unknown. trilinear over the 8 nearest 8x8x8 cells so lights fade into each other instead of 8 block steps
 vec3 cl_farHue(ivec3 b) {
+    // voxel of 8 blocks = one cell, 16+ = whole section: never blend wider than the voxel itself
+    if (cl_quadLevel >= 3u) {
+        uint data = cl_farSection(b >> 4);
+        if (data == 0xFFFFFFFFu) {
+            return vec3(1.0);
+        }
+        vec3 s = vec3(0.0);
+        if (cl_quadLevel == 3u) {
+            s = cl_farDecode(cl_far[data + ((uint(b.y >> 3) & 1u) << 2 | (uint(b.z >> 3) & 1u) << 1 | (uint(b.x >> 3) & 1u))]);
+        } else {
+            for (uint k = 0u; k < 8u; k++) {
+                s += cl_farDecode(cl_far[data + k]);
+            }
+        }
+        float m = max(s.r, max(s.g, s.b));
+        return m > 0.0 ? s / m : vec3(1.0);
+    }
     vec3 f = (vec3(b) + 0.5) / 8.0 - 0.5;
     ivec3 base = ivec3(floor(f));
     vec3 t = f - vec3(base);

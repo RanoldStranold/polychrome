@@ -57,6 +57,7 @@ public final class FarIngest {
         @SuppressWarnings("unchecked")
         PalettedContainer<BlockState>[] palettes = new PalettedContainer[sections.length];
         it.unimi.dsi.fastutil.ints.Int2IntMap[] rules = new it.unimi.dsi.fastutil.ints.Int2IntMap[sections.length];
+        HueField.Blocks[] blocks = new HueField.Blocks[sections.length];
         for (int i = 0; i < sections.length; i++) {
             light[i] = HueWorker.readLight(level, cx, minSectionY + i, cz);
             LevelChunkSection section = sections[i];
@@ -66,10 +67,11 @@ public final class FarIngest {
                 rules[i] = HueWorker.ruleSources(section, cx, minSectionY + i, cz, (x, y, z) -> (x >> 4) == cx && (z >> 4) == cz
                         && y >= chunk.getMinY() && y <= chunk.getMaxY() ? chunk.getBlockState(new net.minecraft.core.BlockPos(x, y, z)) : null);
             }
+            blocks[i] = HueWorker.blocksOf(section, light[i] != null, palettes[i]);
         }
         this.tasks.add(() -> {
             for (int i = 0; i < light.length; i++) {
-                this.field.loadSection(cx, minSectionY + i, cz, light[i], HueWorker.sources(palettes[i], rules[i]));
+                this.field.loadSection(cx, minSectionY + i, cz, light[i], HueWorker.sources(palettes[i], rules[i]), blocks[i]);
             }
             this.track(cx, cz, minSectionY, light.length);
         });
@@ -85,6 +87,7 @@ public final class FarIngest {
                 ? section.getStates().copy() : null;
         // only the section is known here
         it.unimi.dsi.fastutil.ints.Int2IntMap rules = palette == null ? null : HueWorker.ruleSources(section, cx, cy, cz, (x, y, z) -> null);
+        HueField.Blocks blocks = HueWorker.blocksOf(section, light != null, palette);
         this.tasks.add(() -> {
             this.sectionsHanded++;
             if (!this.columns.contains(column(cx, cz))) {
@@ -93,7 +96,7 @@ public final class FarIngest {
                 }
                 this.track(cx, cz, minSectionY, sectionCount);
             }
-            this.field.loadSection(cx, cy, cz, light, HueWorker.sources(palette, rules));
+            this.field.loadSection(cx, cy, cz, light, HueWorker.sources(palette, rules), blocks);
         });
         this.callerNanos.add(System.nanoTime() - start);
         this.callerCalls.increment();

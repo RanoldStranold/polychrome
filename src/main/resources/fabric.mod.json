@@ -6,7 +6,9 @@
   "name": "Polychrome",
   "description": "Colored block light that keeps the light engine's brightness. Colors come from resource packs.",
   "authors": ["Ranold"],
-  "contact": {},
+  "contact": {
+    "homepage": "https://modrinth.com/mod/polychromed"
+  },
 
   "license": "All-Rights-Reserved",
 

@@ -29,11 +29,13 @@ import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.world.level.storage.LevelResource;
 import net.ranold.polychrome.color.LightColors;
 import net.ranold.polychrome.compat.DynamicLightsCompat;
+import net.ranold.polychrome.compat.SyncWarning;
 import net.ranold.polychrome.far.FarColors;
 import net.ranold.polychrome.far.FarIngest;
 import net.ranold.polychrome.field.DynamicLight;
 import net.ranold.polychrome.field.HueWorker;
 import net.ranold.polychrome.gpu.LightVolume;
+import net.ranold.polychrome.gpu.MeshSync;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -56,7 +58,9 @@ public final class Polychrome implements ClientModInitializer {
 
     private static final LightVolume VOLUME = new LightVolume();
     // null unless a LOD mod that reads it is installed
-    private static final @Nullable FarColors FAR = FabricLoader.getInstance().isModLoaded("voxy") ? new FarColors() : null;
+    // LOD mods (voxy, distant horizons): colors of every section seen, saved with the world
+    private static final boolean DISTANT_HORIZONS = FabricLoader.getInstance().isModLoaded("distanthorizons");
+    private static final @Nullable FarColors FAR = FabricLoader.getInstance().isModLoaded("voxy") || DISTANT_HORIZONS ? new FarColors(DISTANT_HORIZONS) : null;
     // colors chunks that get generated but never loaded (chunky etc)
     private static volatile @Nullable FarIngest farIngest;
     private static volatile @Nullable HueWorker worker;
@@ -73,6 +77,11 @@ public final class Polychrome implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        if (PolychromeMixinPlugin.DISABLED) {
+            LOGGER.warn("Polychrome is switched off (-Dpolychrome.disabled=true)");
+            return;
+        }
+        SyncWarning.register();
         // colors load off thread and install on main. in a world the reload screen waits until every chunk is recolored
         ResourceLoader.get(PackType.CLIENT_RESOURCES).registerReloadListener(
                 Identifier.fromNamespaceAndPath(MOD_ID, "light_colors"),
@@ -91,6 +100,10 @@ public final class Polychrome implements ClientModInitializer {
             // left the world. disconnect event isnt always in time, stop() also saves distant color
             if (client.level == null && worker != null) {
                 stop();
+            }
+            // dimension change: new colors from the first tick, not the first chunk (api reads them in between)
+            if (client.level != null && worker != null && workerLevel != client.level) {
+                workerFor(client.level);
             }
             if (DYNAMIC_LIGHTS && worker != null && client.level != null) {
                 long start = System.nanoTime();
@@ -144,6 +157,20 @@ public final class Polychrome implements ClientModInitializer {
         return FAR;
     }
 
+    // the game draws with OpenGL (not vulkan)
+    public static boolean openGl() {
+        try {
+            var device = com.mojang.blaze3d.systems.RenderSystem.tryGetDevice();
+            return device != null && "OpenGL".equals(device.getDeviceInfo().backendName());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public static boolean distantHorizons() {
+        return DISTANT_HORIZONS;
+    }
+
     public static @Nullable FarIngest farIngest() {
         return farIngest;
     }
@@ -151,6 +178,10 @@ public final class Polychrome implements ClientModInitializer {
     // diagnostics
     public static boolean colorPending() {
         return !lightDirty.isEmpty() || (worker != null && worker.isBusy()) || VOLUME.pendingUploads() > 0 || (FAR != null && FAR.pending());
+    }
+
+    public static @Nullable HueWorker worker() {
+        return worker;
     }
 
     public static long workerPasses() {
@@ -203,7 +234,7 @@ public final class Polychrome implements ClientModInitializer {
             return;
         }
         if (self) {
-            hue.sourceChanged(pos.getX(), pos.getY(), pos.getZ(), sourceAt(level, pos, state));
+            hue.blockChanged(pos.getX(), pos.getY(), pos.getZ(), state, sourceAt(level, pos, state));
         }
         if (LightColors.anyRules()) {
             for (Direction side : Direction.values()) {
@@ -232,8 +263,9 @@ public final class Polychrome implements ClientModInitializer {
             }
             worker = new HueWorker(VOLUME::publish, FAR == null ? null : FAR::publish);
             workerLevel = level;
+            SyncWarning.worldJoined();
             if (FAR != null) {
-                FAR.open(farFile(level));
+                FAR.open(farFile(level), level.getMinSectionY());
                 farIngest = new FarIngest(FAR);
             }
             LOGGER.info("[lifecycle] new hue worker for level {}", System.identityHashCode(level));
@@ -316,6 +348,8 @@ public final class Polychrome implements ClientModInitializer {
         }
         long start = System.nanoTime();
         rebuild();
+        long rebuilt = System.nanoTime() - start;
+        long[] firstIdle = {-1};
         CompletableFuture<Void> done = new CompletableFuture<>();
         int[] idlePolls = {0};
         ScheduledFuture<?>[] watch = new ScheduledFuture<?>[1];
@@ -324,6 +358,11 @@ public final class Polychrome implements ClientModInitializer {
             long elapsed = System.nanoTime() - start;
             // two quiet checks 20ms apart = worker really done
             idlePolls[0] = current == null || !current.isBusy() ? idlePolls[0] + 1 : 0;
+            if (idlePolls[0] == 1 && firstIdle[0] < 0) {
+                firstIdle[0] = elapsed;
+            } else if (idlePolls[0] == 0) {
+                firstIdle[0] = -1;
+            }
             if (idlePolls[0] >= 2 || elapsed > RECOLOR_TIMEOUT_NANOS) {
                 lastRecolorMillis = elapsed / 1_000_000;
                 if (elapsed > RECOLOR_TIMEOUT_NANOS) {
@@ -331,6 +370,12 @@ public final class Polychrome implements ClientModInitializer {
                 } else {
                     LOGGER.info("Recolored every loaded chunk for the new light colors in {} ms", lastRecolorMillis);
                 }
+                if (current != null) {
+                    long[] split = current.split();
+                    LOGGER.info("[polychrome-perf] recolor breakdown: rebuild on game thread {} ms (copying {} ms), worker tasks {} ms, section passes {} ms, packing {} ms, worker idle first seen at {} ms, done at {} ms",
+                            rebuilt / 1_000_000, split[3] / 1_000_000, split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, firstIdle[0] / 1_000_000, elapsed / 1_000_000);
+                }
+                timeUpload = true;
                 VOLUME.uploadEverythingNextFrame();
                 done.complete(null);
                 watch[0].cancel(false);
@@ -377,6 +422,17 @@ public final class Polychrome implements ClientModInitializer {
         return times;
     }
 
+    private static final long WAIT_LIMIT = 8_000_000L;
+    // measuring: -Dpolychrome.noColorWait=true turns the wait off
+    private static final boolean COLOR_WAIT = !Boolean.getBoolean("polychrome.noColorWait");
+
+    public static String flushWaits() {
+        return worker == null ? "no worker" : worker.waitStats();
+    }
+
+    // diagnostics: time the full upload after a recolor
+    private static volatile boolean timeUpload;
+
     public static void onFrame(Vec3 camera) {
         FrameBenchmark.onFrame();
         if (frameTimes != null) {
@@ -401,11 +457,23 @@ public final class Polychrome implements ClientModInitializer {
                 worker.lightChanged(workerLevel, SectionPos.x(key), SectionPos.y(key), SectionPos.z(key));
             }
             lightDirty.clear();
+            worker.flushLight();
+        }
+        if (worker != null && MeshSync.takeImportantLanded() && COLOR_WAIT) {
+            // a player change was built before drawing: its light must have color this frame
+            worker.waitCaughtUp(WAIT_LIMIT);
         }
         boolean enabled = tintEnabled && Minecraft.getInstance().level != null && worker != null;
         int benchmarkMode = FrameBenchmark.running() ? FrameBenchmark.mode() : 0;
+        boolean timing = timeUpload;
+        long uploadStart = System.nanoTime();
         VOLUME.onFrame(camera, enabled && benchmarkMode != 1 && benchmarkMode != 2);
-        if (FAR != null) {
+        if (timing) {
+            timeUpload = false;
+            LOGGER.info("[polychrome-perf] recolor upload frame: {} ms", (System.nanoTime() - uploadStart) / 1_000_000.0);
+        }
+        // voxy's plain GL buffer: never on vulkan (voxy refuses it). distant horizons' goes through the pipeline
+        if (FAR != null && (FAR.pipeline() || openGl())) {
             FAR.onFrame(camera, enabled && benchmarkMode != 1 && benchmarkMode != 3);
         }
     }

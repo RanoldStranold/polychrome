@@ -53,6 +53,7 @@ public final class VoxyCompat {
                 .replace(SETUP_ANCHOR, """
                             #ifdef LIGHTING_SAMPLER_BINDING
                             cl_quadBlock = cl_faceBlock(getLoDPosition(sPos), lodLevel, extractPos(rawQuad), face);
+                            cl_quadLevel = lodLevel;
                             #endif
                         """ + SETUP_ANCHOR)
                 .replace(LIGHT_LINE, "    vec4 tinting = cl_farTint(getLighting(lighting), lighting);");

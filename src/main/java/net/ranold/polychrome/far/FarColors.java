@@ -1,16 +1,27 @@
 package net.ranold.polychrome.far;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.UniformType;
+import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import net.minecraft.world.phys.Vec3;
 import net.ranold.polychrome.Polychrome;
 import net.ranold.polychrome.gpu.LightVolume;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL11C;
+import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.GL45C;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
+import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.file.Path;
 import java.util.BitSet;
@@ -18,9 +29,16 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-// distant color for LOD mods (voxy): owns the FarTable, keeps it in one GL SSBO, saves it with the world.
-// plain GL because voxy is. render thread only, except publish() (hue worker)
+// distant color for LOD mods: owns the FarTable, keeps it on the GPU, saves it with the world. voxy: one plain GL
+// SSBO (voxy is plain GL). distant horizons: a texel buffer through the game's pipeline (works on vulkan too).
+// render thread only, except publish() (hue worker)
 public final class FarColors {
+
+    // distant horizons' terrain pipeline gets this (MixinRenderPipelineBuilder), must match shaders/dh/far_colors.glsl
+    public static final String UNIFORM = "CL_Far";
+    public static final BindGroupLayout LAYOUT = BindGroupLayout.builder()
+            .withUniform(UNIFORM, UniformType.TEXEL_BUFFER, GpuFormat.R32_UINT)
+            .build();
 
     // voxy uses 0-6
     public static final int BINDING = 9;
@@ -42,7 +60,7 @@ public final class FarColors {
     });
     private final Object saveLock = new Object();
 
-    private FarTable table = new FarTable();
+    private FarTable table = new FarTable(0);
     private volatile int generation;
     private @Nullable Path file;
     private boolean changedSinceSave;
@@ -54,10 +72,21 @@ public final class FarColors {
     private int uploadCalls, uploadInts;
 
     private int buffer;
-    // entries the last dimension used, emptied on the GPU for the next one
-    private final BitSet stale = new BitSet();
+    // pipeline mode: same contents, as a game buffer
+    private final boolean pipeline;
+    private @Nullable GpuBuffer gpu;
+    // data slots the GPU buffer has room for
+    private int bufferSlots;
     private final int[] header = new int[FarTable.HEADER_INTS];
     private boolean headerWritten;
+
+    public FarColors(boolean pipeline) {
+        this.pipeline = pipeline;
+    }
+
+    public boolean pipeline() {
+        return this.pipeline;
+    }
 
     // from the hue worker, null = light went out
     public void publish(long key, int @Nullable [] cells) {
@@ -65,8 +94,11 @@ public final class FarColors {
     }
 
     // starts empty, loads the save in the background
-    public void open(@Nullable Path file) {
+    public void open(@Nullable Path file, int lowestSectionY) {
         this.close();
+        BitSet stale = this.table.dirtyDir();
+        this.table = new FarTable(lowestSectionY);
+        this.table.dirtyDir().or(stale);
         this.file = file;
         if (file == null) {
             return;
@@ -94,8 +126,11 @@ public final class FarColors {
         }
         this.generation++;
         this.incoming.clear();
-        this.stale.or(this.table.occupiedIndex());
-        this.table = new FarTable();
+        // last dimension's columns emptied on the GPU
+        BitSet stale = this.table.occupiedColumns();
+        stale.or(this.table.dirtyDir());
+        this.table = new FarTable(this.table.lowY());
+        this.table.dirtyDir().or(stale);
         this.file = null;
         this.changedSinceSave = false;
         this.headerWritten = false;
@@ -124,6 +159,10 @@ public final class FarColors {
         this.uploadCalls = 0;
         this.uploadInts = 0;
         this.upload(enabled);
+        String warning = this.table.takeWarning();
+        if (warning != null) {
+            Polychrome.LOGGER.warn(warning);
+        }
         long uploadEnd = System.nanoTime();
 
         if (this.file != null && this.changedSinceSave && System.nanoTime() - this.lastSave > SAVE_INTERVAL_NANOS) {
@@ -180,50 +219,145 @@ public final class FarColors {
 
     // render thread, inside voxy's frame
     public void bind() {
+        if (this.pipeline) {
+            if (this.gpu instanceof GlBuffer gl) {
+                GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING, gl.handle());
+            }
+            return;
+        }
         if (this.buffer == 0) {
             this.upload(false);
         }
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING, this.buffer);
     }
 
+    // a pass binding a lightmap: distant horizons' terrain reads the table there. other passes ignore the name
+    public void bind(RenderPass pass) {
+        if (this.pipeline && this.gpu != null) {
+            pass.setUniform(UNIFORM, this.gpu);
+        }
+    }
+
     private void upload(boolean enabled) {
+        if (this.pipeline) {
+            this.uploadPipeline(enabled);
+            return;
+        }
         FarTable table = this.table;
         if (this.buffer == 0) {
             this.buffer = GL45C.glCreateBuffers();
-            GL45C.glNamedBufferStorage(this.buffer, (long) table.totalInts() * 4, GL45C.GL_DYNAMIC_STORAGE_BIT);
-            // new table is all -1, cleared on the GPU instead of uploading 28 MiB. only once,
-            // clearing it on every world change cost several ms
+            this.bufferSlots = table.dataSlots();
+            GL45C.glNamedBufferStorage(this.buffer, (long) FarTable.totalInts(this.bufferSlots) * 4, GL45C.GL_DYNAMIC_STORAGE_BIT);
+            // empty directory; data is only read where the directory points, after it was written
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                GL45C.glClearNamedBufferData(this.buffer, GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, stack.ints(-1));
+                GL45C.glClearNamedBufferSubData(this.buffer, GL30C.GL_R32UI, 0, (long) FarTable.DATA_START * 4,
+                        GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, stack.ints(0));
             }
-            Polychrome.LOGGER.info("Distant light color table created: {} sections, {} MiB", table.dataSlots(), (long) table.totalInts() * 4 >> 20);
-            this.stale.clear();
+            Polychrome.LOGGER.info("Distant light color table created: {} sections, {} MiB", this.bufferSlots,
+                    (long) FarTable.totalInts(this.bufferSlots) * 4 >> 20);
             this.headerWritten = false;
+        } else if (table.dataSlots() > this.bufferSlots) {
+            this.grow(table.dataSlots());
         }
-        if (table.takeCleared()) {
-            // new dimension: only empty the entries the last one used
-            this.uploadRuns(this.stale, FarTable.HEADER_INTS, 3, (from, to, out) -> {
-                for (int i = (to - from) * 3; i > 0; i--) {
-                    out.put(-1);
-                }
-            });
-            this.headerWritten = false;
-        }
-        this.uploadRuns(table.dirtyIndex(), FarTable.HEADER_INTS, 3, table::writeIndex);
-        this.uploadRuns(table.dirtyData(), table.dataStart(), FarTable.CELLS, table::writeData);
+        this.uploadRuns(table.dirtyDir(), FarTable.DIR_START, FarTable.DIR_INTS, table::writeDir);
+        this.uploadRuns(table.dirtyData(), FarTable.DATA_START, FarTable.CELLS, table::writeData);
 
-        int[] wanted = {table.indexEntries() - 1, Float.floatToRawIntBits(LightVolume.SATURATION), enabled ? 1 : 0, table.dataStart()};
+        int[] wanted = {table.lowY(), Float.floatToRawIntBits(LightVolume.SATURATION), enabled ? 1 : 0};
         if (!this.headerWritten || !java.util.Arrays.equals(wanted, this.header)) {
             System.arraycopy(wanted, 0, this.header, 0, wanted.length);
             IntBuffer data = MemoryUtil.memAllocInt(FarTable.HEADER_INTS);
             try {
-                data.put(wanted).flip();
+                data.put(this.header).flip();
                 GL45C.glNamedBufferSubData(this.buffer, 0, data);
             } finally {
                 MemoryUtil.memFree(data);
             }
             this.headerWritten = true;
         }
+    }
+
+    private void uploadPipeline(boolean enabled) {
+        FarTable table = this.table;
+        GpuDevice device = RenderSystem.getDevice();
+        CommandEncoder encoder = device.createCommandEncoder();
+        int usage = GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC;
+        if (this.gpu == null) {
+            this.bufferSlots = table.dataSlots();
+            this.gpu = device.createBuffer(() -> "Polychrome distant color", usage, (long) FarTable.totalInts(this.bufferSlots) * 4);
+            // empty directory; data is only read where the directory points, after it was written
+            ByteBuffer zeros = MemoryUtil.memCalloc(FarTable.DATA_START * 4);
+            try {
+                encoder.writeToBuffer(this.gpu.slice(0, (long) FarTable.DATA_START * 4), zeros);
+            } finally {
+                MemoryUtil.memFree(zeros);
+            }
+            Polychrome.LOGGER.info("Distant light color table created: {} sections, {} MiB", this.bufferSlots,
+                    (long) FarTable.totalInts(this.bufferSlots) * 4 >> 20);
+            this.headerWritten = false;
+        } else if (table.dataSlots() > this.bufferSlots) {
+            int slots = table.dataSlots();
+            GpuBuffer bigger = device.createBuffer(() -> "Polychrome distant color", usage, (long) FarTable.totalInts(slots) * 4);
+            encoder.copyToBuffer(this.gpu.slice(), bigger.slice(0, this.gpu.size()));
+            this.gpu.close();
+            this.gpu = bigger;
+            Polychrome.LOGGER.info("Distant light color table grown: {} -> {} sections, {} MiB", this.bufferSlots, slots,
+                    (long) FarTable.totalInts(slots) * 4 >> 20);
+            this.bufferSlots = slots;
+        }
+        GpuBuffer target = this.gpu;
+        this.writeRuns(table.dirtyDir(), FarTable.DIR_START, FarTable.DIR_INTS, table::writeDir, encoder, target);
+        this.writeRuns(table.dirtyData(), FarTable.DATA_START, FarTable.CELLS, table::writeData, encoder, target);
+
+        int[] wanted = {table.lowY(), Float.floatToRawIntBits(LightVolume.SATURATION), enabled ? 1 : 0};
+        if (!this.headerWritten || !java.util.Arrays.equals(wanted, this.header)) {
+            System.arraycopy(wanted, 0, this.header, 0, wanted.length);
+            ByteBuffer data = MemoryUtil.memAlloc(FarTable.HEADER_INTS * 4);
+            try {
+                data.asIntBuffer().put(this.header);
+                encoder.writeToBuffer(target.slice(0, (long) FarTable.HEADER_INTS * 4), data);
+            } finally {
+                MemoryUtil.memFree(data);
+            }
+            this.headerWritten = true;
+        }
+    }
+
+    // pipeline mode uploadRuns
+    private void writeRuns(BitSet dirty, int base, int stride, RangeWriter writer, CommandEncoder encoder, GpuBuffer target) {
+        int from = dirty.nextSetBit(0);
+        while (from >= 0) {
+            int to = from + 1;
+            int next = dirty.nextSetBit(to);
+            while (next >= 0 && next - to < RUN_GAP) {
+                to = next + 1;
+                next = dirty.nextSetBit(to);
+            }
+            int ints = (to - from) * stride;
+            ByteBuffer data = MemoryUtil.memAlloc(ints * 4);
+            try {
+                IntBuffer view = data.asIntBuffer();
+                writer.write(from, to, view);
+                encoder.writeToBuffer(target.slice((long) (base + from * stride) * 4, (long) ints * 4), data);
+                this.uploadCalls++;
+                this.uploadInts += ints;
+            } finally {
+                MemoryUtil.memFree(data);
+            }
+            from = next;
+        }
+        dirty.clear();
+    }
+
+    // bigger buffer, old contents copied on the GPU: no re-upload, no clear
+    private void grow(int slots) {
+        int bigger = GL45C.glCreateBuffers();
+        GL45C.glNamedBufferStorage(bigger, (long) FarTable.totalInts(slots) * 4, GL45C.GL_DYNAMIC_STORAGE_BIT);
+        GL45C.glCopyNamedBufferSubData(this.buffer, bigger, 0, 0, (long) FarTable.totalInts(this.bufferSlots) * 4);
+        GL15C.glDeleteBuffers(this.buffer);
+        this.buffer = bigger;
+        Polychrome.LOGGER.info("Distant light color table grown: {} -> {} sections, {} MiB", this.bufferSlots, slots,
+                (long) FarTable.totalInts(slots) * 4 >> 20);
+        this.bufferSlots = slots;
     }
 
     private interface RangeWriter {
@@ -266,28 +400,31 @@ public final class FarColors {
 
     // reads the GPU buffer back and compares with the table, returns ints that differ (-1 = no buffer). slow, diagnostics
     public int verifyGpu() {
+        if (this.pipeline) {
+            // no readback through the pipeline: not checked
+            return -2;
+        }
         if (this.buffer == 0) {
             return -1;
         }
-        int total = this.table.totalInts();
+        int total = FarTable.totalInts(this.bufferSlots);
         IntBuffer gpu = MemoryUtil.memAllocInt(total);
         IntBuffer cpu = MemoryUtil.memAllocInt(total);
         try {
             GL45C.glGetNamedBufferSubData(this.buffer, 0, gpu);
             cpu.put(this.header);
-            this.table.writeIndex(0, this.table.indexEntries(), cpu);
-            this.table.writeData(0, this.table.dataSlots(), cpu);
+            this.table.writeDir(0, FarTable.RING * FarTable.RING, cpu);
+            this.table.writeData(0, this.bufferSlots, cpu);
             int differ = 0;
-            int dataStart = this.table.dataStart();
             for (int i = 0; i < total; i++) {
-                // free slot can still hold an old dimension's color, nothing reads it
-                if (i >= dataStart && !this.table.isSlotUsed((i - dataStart) / FarTable.CELLS)) {
+                // free slot can hold anything, nothing reads it
+                if (i >= FarTable.DATA_START && !this.table.isSlotUsed((i - FarTable.DATA_START) / FarTable.CELLS)) {
                     continue;
                 }
                 if (gpu.get(i) != cpu.get(i)) {
                     if (differ < 5) {
                         Polychrome.LOGGER.info("GPU distant color differs at int {} (data starts at {}): gpu {} cpu {}", i,
-                                this.table.dataStart(), Integer.toHexString(gpu.get(i)), Integer.toHexString(cpu.get(i)));
+                                FarTable.DATA_START, Integer.toHexString(gpu.get(i)), Integer.toHexString(cpu.get(i)));
                     }
                     differ++;
                 }
@@ -306,7 +443,7 @@ public final class FarColors {
     }
 
     public String stats() {
-        return "distant: known " + this.table.size() + ", on GPU " + this.table.residentCount() + " of " + this.table.dataSlots()
-                + " (" + ((long) this.table.totalInts() * 4 >> 10) + " KiB)";
+        return "distant: known " + this.table.size() + ", on GPU " + this.table.residentCount() + " in " + this.bufferSlots
+                + " slots (" + ((long) FarTable.totalInts(this.bufferSlots) * 4 >> 10) + " KiB)";
     }
 }

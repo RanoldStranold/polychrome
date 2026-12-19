@@ -4,13 +4,14 @@ import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 
 // config/polychrome.properties. sodium's general page and the mod menu screen both go through here so
-// they stay in sync
+// they stay in sync. the file's other settings are read by Options
 public final class Settings {
 
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("polychrome.properties");
@@ -35,15 +36,25 @@ public final class Settings {
         return Polychrome.tintEnabled();
     }
 
+    // only the enabled line changes, the player's other lines and notes stay
     public static void setEnabled(boolean enabled) {
         Polychrome.setTintEnabled(enabled);
-        Properties props = new Properties();
-        props.setProperty("enabled", Boolean.toString(enabled));
         try {
-            Files.createDirectories(FILE.getParent());
-            try (Writer writer = Files.newBufferedWriter(FILE)) {
-                props.store(writer, "Polychrome");
+            List<String> lines = Files.exists(FILE) ? new ArrayList<>(Files.readAllLines(FILE)) : new ArrayList<>();
+            String line = "enabled=" + enabled;
+            int at = -1;
+            for (int i = 0; i < lines.size() && at < 0; i++) {
+                if (lines.get(i).trim().startsWith("enabled")) {
+                    at = i;
+                }
             }
+            if (at >= 0) {
+                lines.set(at, line);
+            } else {
+                lines.add(line);
+            }
+            Files.createDirectories(FILE.getParent());
+            Files.write(FILE, lines);
         } catch (IOException e) {
             Polychrome.LOGGER.warn("Could not save {}: {}", FILE, e.getMessage());
         }

@@ -2,8 +2,9 @@ package net.ranold.polychrome.far;
 
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import net.ranold.polychrome.Polychrome;
+import org.jspecify.annotations.Nullable;
 import net.ranold.polychrome.field.HueField;
+import net.ranold.polychrome.field.Rgb9e5;
 
 import java.nio.IntBuffer;
 import java.util.Arrays;
@@ -11,22 +12,31 @@ import java.util.BitSet;
 
 // coarse color for LODs: 8 Rgb9e5 per section (8x8x8 blocks each, see HueField.packFar).
 // store = every section ever colored, kept after unload and saved.
-// gpu table = sections within RADIUS of the camera, laid out exactly like far_colors.glsl reads it:
-//   [0] index mask, [1] saturation bits, [2] enabled, [3] data start,
-//   then the index (linear probing, 3 ints: key lo, key hi, slot, -1 = empty, 2x the data slots),
-//   then 8 ints per data slot.
-// fixed size (MAX_DATA_SLOTS, 16 MiB data + 12 MiB index) because doubling it caused multi ms frames.
-// past that sections stay white. render thread owns it, not thread safe
+// gpu side = sections within RADIUS columns of the camera, laid out exactly like far_colors.glsl reads it:
+//   header: [0] lowest section y, [1] saturation bits, [2] enabled, rest 0 (written by FarColors)
+//   directory: ring of RING x RING columns (x & RING-1, z & RING-1), 4 ints each: first slot, lit mask low 32
+//     heights, high 32 heights, tag (x & 0xFFFF | z << 16, so a stale column never answers for another)
+//   data: 8 ints per slot. a column's lit sections sit in one block, lowest y first, so a section's slot is
+//     first slot + lit heights below it. blocks have power-of-two room, grow / shrink by moving.
+// data area grows by doubling up to MAX_SLOTS. render thread owns it, not thread safe
 public final class FarTable {
 
     public static final int CELLS = 8;
-    public static final int HEADER_INTS = 4;
-    // sections, = 4096 blocks
-    public static final int RADIUS = 256;
+    public static final int HEADER_INTS = 8;
+    public static final int RING = 512;
+    // columns from the camera, must stay below RING / 2
+    public static final int RADIUS = RING / 2 - 1;
+    public static final int DIR_INTS = 4;
+    public static final int DIR_START = HEADER_INTS;
+    public static final int DATA_START = DIR_START + RING * RING * DIR_INTS;
+    public static final int HEIGHTS = 64;
     // camera move in sections before the GPU set gets rechecked
     private static final int RECENTER_STEP = 16;
-    public static final int MAX_DATA_SLOTS = 1 << 19;
-    private static final int EMPTY = -1;
+    private static final int START_SLOTS = 1 << 16;
+    public static final int MAX_SLOTS = 1 << 23;
+    private static final int MAX_BLOCK = HEIGHTS;
+
+    private final int lowY;
 
     // store
     private final Long2IntOpenHashMap storeSlot = new Long2IntOpenHashMap();
@@ -34,21 +44,25 @@ public final class FarTable {
     private final IntArrayList storeFree = new IntArrayList();
     private int storeTop;
 
-    // gpu table
-    private int dataSlots;
-    private int mask;
-    private int[] index;
-    // gpu slot -> store slot, -1 = free
-    private int[] gpuToStore;
-    private final IntArrayList gpuFree = new IntArrayList();
-    private int gpuTop;
+    // gpu side, per ring column
+    private final int[] colBase = new int[RING * RING];
+    private final int[] colCap = new int[RING * RING];
+    private final long[] colMask = new long[RING * RING];
+    private final int[] colTag = new int[RING * RING];
+    // per data slot: store slot shown there, -1 free
+    private int[] slotStore = new int[START_SLOTS];
+    private int slots = START_SLOTS;
+    private int slotTop;
+    // free blocks by size, index = log2(size)
+    private final IntArrayList[] freeBlocks = new IntArrayList[Integer.numberOfTrailingZeros(MAX_BLOCK) + 1];
     private int residentCount;
-    private boolean warnedFull;
+    private boolean warnedFull, warnedHeight;
+    // logged by FarColors, no game classes here (unit tests)
+    private @Nullable String warning;
 
     // uploads
-    private final BitSet dirtyIndex = new BitSet();
+    private final BitSet dirtyDir = new BitSet();
     private final BitSet dirtyData = new BitSet();
-    private boolean cleared;
 
     // camera
     private int centerX = Integer.MIN_VALUE / 2, centerZ = Integer.MIN_VALUE / 2;
@@ -56,9 +70,13 @@ public final class FarTable {
     private long[] recenterKeys = new long[0];
     private int recenterPos;
 
-    public FarTable() {
+    public FarTable(int lowestSectionY) {
+        this.lowY = lowestSectionY;
         this.storeSlot.defaultReturnValue(-1);
-        this.allocateGpu(MAX_DATA_SLOTS);
+        Arrays.fill(this.slotStore, -1);
+        for (int i = 0; i < this.freeBlocks.length; i++) {
+            this.freeBlocks[i] = new IntArrayList();
+        }
     }
 
 
@@ -71,6 +89,9 @@ public final class FarTable {
         System.arraycopy(cells, 0, this.storeData, slot * CELLS, CELLS);
         if (this.inWindow(key)) {
             this.makeResident(key, slot, true);
+        } else {
+            // left the window, recheck not done yet: dont show the old color meanwhile
+            this.removeResident(key);
         }
     }
 
@@ -165,141 +186,169 @@ public final class FarTable {
     }
 
 
+    // must match far_colors.glsl
+    public static int column(int sx, int sz) {
+        return ((sz & (RING - 1)) << 9) | (sx & (RING - 1));
+    }
+
+    public static int tag(int sx, int sz) {
+        return (sx & 0xFFFF) | (sz << 16);
+    }
+
     private void makeResident(long key, int storeSlot, boolean changed) {
-        int at = this.findIndex(key);
-        if (at >= 0) {
-            int gpu = this.index[at * 3 + 2];
-            this.gpuToStore[gpu] = storeSlot;
+        int sx = HueField.sectionX(key), sz = HueField.sectionZ(key);
+        int bit = HueField.sectionY(key) - this.lowY;
+        if (bit < 0 || bit >= HEIGHTS) {
+            if (!this.warnedHeight) {
+                this.warnedHeight = true;
+                this.warning = "Distant light color only covers " + HEIGHTS + " sections up from y " + this.lowY * 16
+                        + "; light at y " + HueField.sectionY(key) * 16 + " stays white";
+            }
+            return;
+        }
+        int c = column(sx, sz);
+        int tag = tag(sx, sz);
+        long mask = this.colMask[c];
+        if (mask != 0 && this.colTag[c] != tag) {
+            this.evict(c);
+            mask = 0;
+        }
+        int count = Long.bitCount(mask);
+        int rank = Long.bitCount(mask & ((1L << bit) - 1));
+        if ((mask & (1L << bit)) != 0) {
+            int slot = this.colBase[c] + rank;
+            this.slotStore[slot] = storeSlot;
             if (changed) {
-                this.dirtyData.set(gpu);
+                this.dirtyData.set(slot);
             }
             return;
         }
-        if (this.residentCount >= this.dataSlots) {
-            if (!this.warnedFull) {
-                this.warnedFull = true;
-                Polychrome.LOGGER.warn("Distant light color table full ({} sections); more distant light stays white", MAX_DATA_SLOTS);
-            }
+        if (count + 1 > this.colCap[c] && !this.resize(c, count, this.colCap[c] == 0 ? 1 : this.colCap[c] * 2)) {
             return;
         }
-        int gpu = this.gpuFree.isEmpty() ? this.gpuTop++ : this.gpuFree.popInt();
-        this.gpuToStore[gpu] = storeSlot;
+        int base = this.colBase[c];
+        System.arraycopy(this.slotStore, base + rank, this.slotStore, base + rank + 1, count - rank);
+        this.slotStore[base + rank] = storeSlot;
+        this.dirtyData.set(base + rank, base + count + 1);
+        this.colMask[c] = mask | (1L << bit);
+        this.colTag[c] = tag;
+        this.dirtyDir.set(c);
         this.residentCount++;
-        this.insertIndex(key, gpu);
-        this.dirtyData.set(gpu);
     }
 
     private void removeResident(long key) {
-        int at = this.findIndex(key);
-        if (at < 0) {
+        int sx = HueField.sectionX(key), sz = HueField.sectionZ(key);
+        int bit = HueField.sectionY(key) - this.lowY;
+        if (bit < 0 || bit >= HEIGHTS) {
             return;
         }
-        int gpu = this.index[at * 3 + 2];
-        this.gpuToStore[gpu] = -1;
-        this.gpuFree.add(gpu);
+        int c = column(sx, sz);
+        long mask = this.colMask[c];
+        if (this.colTag[c] != tag(sx, sz) || (mask & (1L << bit)) == 0) {
+            return;
+        }
+        int count = Long.bitCount(mask);
+        int rank = Long.bitCount(mask & ((1L << bit) - 1));
+        int base = this.colBase[c];
+        System.arraycopy(this.slotStore, base + rank + 1, this.slotStore, base + rank, count - rank - 1);
+        this.slotStore[base + count - 1] = -1;
+        this.dirtyData.set(base + rank, base + count);
+        this.colMask[c] = mask & ~(1L << bit);
+        this.dirtyDir.set(c);
         this.residentCount--;
-        this.removeIndex(key);
+        count--;
+        if (count == 0) {
+            this.freeBlock(base, this.colCap[c]);
+            this.colCap[c] = 0;
+        } else if (this.colCap[c] >= 4 && count <= this.colCap[c] / 4) {
+            this.resize(c, count, this.colCap[c] / 2);
+        }
     }
 
-    // -1 if not on the GPU
-    private int findIndex(long key) {
-        int lo = (int) key, hi = (int) (key >>> 32);
-        int i = this.home(lo, hi);
-        while (this.index[i * 3 + 2] != EMPTY) {
-            if (this.index[i * 3] == lo && this.index[i * 3 + 1] == hi) {
-                return i;
+    // a column left over from before the camera moved, sharing the ring entry
+    private void evict(int c) {
+        this.residentCount -= Long.bitCount(this.colMask[c]);
+        this.freeBlock(this.colBase[c], this.colCap[c]);
+        this.colMask[c] = 0;
+        this.colCap[c] = 0;
+        this.dirtyDir.set(c);
+    }
+
+    // moves the column's sections into a block of the new size, false if out of room
+    private boolean resize(int c, int count, int cap) {
+        int base = this.allocateBlock(cap);
+        if (base < 0) {
+            return false;
+        }
+        int old = this.colBase[c];
+        if (this.colCap[c] > 0) {
+            System.arraycopy(this.slotStore, old, this.slotStore, base, count);
+            this.freeBlock(old, this.colCap[c]);
+        }
+        this.colBase[c] = base;
+        this.colCap[c] = cap;
+        this.dirtyData.set(base, base + count);
+        this.dirtyDir.set(c);
+        return true;
+    }
+
+    // -1 when MAX_SLOTS is reached
+    private int allocateBlock(int cap) {
+        IntArrayList free = this.freeBlocks[Integer.numberOfTrailingZeros(cap)];
+        if (!free.isEmpty()) {
+            return free.popInt();
+        }
+        if (this.slotTop + cap > this.slots) {
+            if (this.slots >= MAX_SLOTS) {
+                if (!this.warnedFull) {
+                    this.warnedFull = true;
+                    this.warning = "Distant light color is full (" + MAX_SLOTS + " sections); more distant light stays white";
+                }
+                return -1;
             }
-            i = (i + 1) & this.mask;
+            int grown = Math.min(MAX_SLOTS, this.slots * 2);
+            this.slotStore = Arrays.copyOf(this.slotStore, grown);
+            Arrays.fill(this.slotStore, this.slots, grown, -1);
+            this.slots = grown;
         }
-        return -1;
+        int base = this.slotTop;
+        this.slotTop += cap;
+        return base;
     }
 
-    private void allocateGpu(int slots) {
-        this.dataSlots = slots;
-        this.mask = slots * 2 - 1;
-        // all -1 like the GPU copy gets cleared to (slot -1 = empty entry)
-        this.index = new int[slots * 2 * 3];
-        Arrays.fill(this.index, EMPTY);
-        this.gpuToStore = new int[slots];
-        Arrays.fill(this.gpuToStore, -1);
-        this.cleared = true;
-    }
-
-    // must match cl_farHash in the shader
-    public static int hash(int lo, int hi) {
-        int h = lo * 0x9E3779B1 ^ hi * 0x85EBCA77;
-        h ^= h >>> 15;
-        h *= 0x2C1B3C6D;
-        h ^= h >>> 12;
-        return h;
-    }
-
-    private int home(int lo, int hi) {
-        return hash(lo, hi) & this.mask;
-    }
-
-    private void insertIndex(long key, int gpu) {
-        int lo = (int) key, hi = (int) (key >>> 32);
-        int i = this.home(lo, hi);
-        while (this.index[i * 3 + 2] != EMPTY) {
-            i = (i + 1) & this.mask;
-        }
-        this.index[i * 3] = lo;
-        this.index[i * 3 + 1] = hi;
-        this.index[i * 3 + 2] = gpu;
-        this.dirtyIndex.set(i);
-    }
-
-    // shifts later entries of the probe run back so lookups dont stop early
-    private void removeIndex(long key) {
-        int lo = (int) key, hi = (int) (key >>> 32);
-        int i = this.home(lo, hi);
-        while (this.index[i * 3 + 2] != EMPTY && (this.index[i * 3] != lo || this.index[i * 3 + 1] != hi)) {
-            i = (i + 1) & this.mask;
-        }
-        if (this.index[i * 3 + 2] == EMPTY) {
+    private void freeBlock(int base, int cap) {
+        if (cap == 0) {
             return;
         }
-        int j = i;
-        while (true) {
-            j = (j + 1) & this.mask;
-            if (this.index[j * 3 + 2] == EMPTY) {
-                break;
-            }
-            int k = this.home(this.index[j * 3], this.index[j * 3 + 1]);
-            boolean stays = i <= j ? (i < k && k <= j) : (i < k || k <= j);
-            if (stays) {
-                continue;
-            }
-            System.arraycopy(this.index, j * 3, this.index, i * 3, 3);
-            this.dirtyIndex.set(i);
-            i = j;
-        }
-        this.index[i * 3 + 2] = EMPTY;
-        this.dirtyIndex.set(i);
+        Arrays.fill(this.slotStore, base, base + cap, -1);
+        this.freeBlocks[Integer.numberOfTrailingZeros(cap)].add(base);
     }
+
 
     // what the shader does, for tests / diagnostics
 
-    // 0 if none, same lookup as the shader
-    public int lookup(int x, int y, int z) {
-        long key = HueField.sectionKey(x >> 4, y >> 4, z >> 4);
-        int lo = (int) key, hi = (int) (key >>> 32);
-        int i = this.home(lo, hi);
-        for (int probe = 0; probe <= this.mask; probe++) {
-            int gpu = this.index[i * 3 + 2];
-            if (gpu == EMPTY) {
-                return 0;
-            }
-            if (this.index[i * 3] == lo && this.index[i * 3 + 1] == hi) {
-                return this.storeData[this.gpuToStore[gpu] * CELLS + HueField.farIndex(x, y, z)];
-            }
-            i = (i + 1) & this.mask;
+    // store offset of the section's cells as the GPU finds them, -1 if not there
+    private int gpuCells(int sx, int sy, int sz) {
+        int bit = sy - this.lowY;
+        if (bit < 0 || bit >= HEIGHTS) {
+            return -1;
         }
-        return 0;
+        int c = column(sx, sz);
+        long mask = this.colMask[c];
+        if (this.colTag[c] != tag(sx, sz) || (mask & (1L << bit)) == 0) {
+            return -1;
+        }
+        int store = this.slotStore[this.colBase[c] + Long.bitCount(mask & ((1L << bit) - 1))];
+        return store < 0 ? -1 : store * CELLS;
     }
 
-    // 0xRRGGBB or -1 for white, same trilinear blend as cl_farHue
+    // 0 if none, same lookup as the shader
+    public int lookup(int x, int y, int z) {
+        int at = this.gpuCells(x >> 4, y >> 4, z >> 4);
+        return at < 0 ? 0 : this.storeData[at + HueField.farIndex(x, y, z)];
+    }
+
+    // 0xRRGGBB or -1 for white, same trilinear blend as cl_farHue for fine (voxy level 0-2) quads
     public int smoothHue(int x, int y, int z) {
         double fx = (x + 0.5) / 8 - 0.5, fy = (y + 0.5) / 8 - 0.5, fz = (z + 0.5) / 8 - 0.5;
         int bx = (int) Math.floor(fx), by = (int) Math.floor(fy), bz = (int) Math.floor(fz);
@@ -312,7 +361,7 @@ public final class FarTable {
                 continue;
             }
             double w = (ox == 1 ? tx : 1 - tx) * (oy == 1 ? ty : 1 - ty) * (oz == 1 ? tz : 1 - tz);
-            float[] c = net.ranold.polychrome.field.Rgb9e5.unpack(cell);
+            float[] c = Rgb9e5.unpack(cell);
             r += c[0] * w;
             g += c[1] * w;
             b += c[2] * w;
@@ -331,66 +380,67 @@ public final class FarTable {
     }
 
 
-    public int indexEntries() {
-        return this.mask + 1;
+    public @Nullable String takeWarning() {
+        String w = this.warning;
+        this.warning = null;
+        return w;
     }
 
+    public int lowY() {
+        return this.lowY;
+    }
+
+    // data slots the GPU buffer needs room for
     public int dataSlots() {
-        return this.dataSlots;
+        return this.slots;
     }
 
-    // after header + index
-    public int dataStart() {
-        return HEADER_INTS + this.indexEntries() * 3;
+    public static int totalInts(int slots) {
+        return DATA_START + slots * CELLS;
     }
 
-    public int totalInts() {
-        return this.dataStart() + this.dataSlots * CELLS;
+    public boolean isSlotUsed(int slot) {
+        return slot < this.slots && this.slotStore[slot] >= 0;
     }
 
-    // true once per new table: clear the GPU copy to -1 before uploading dirty parts
-    public boolean takeCleared() {
-        boolean cleared = this.cleared;
-        this.cleared = false;
-        return cleared;
-    }
-
-    // diagnostics
-    public boolean isSlotUsed(int gpu) {
-        return this.gpuToStore[gpu] >= 0;
-    }
-
-    // so the GPU copy can be emptied entry by entry instead of cleared whole
-    public BitSet occupiedIndex() {
-        BitSet used = new BitSet();
-        for (int i = 0; i <= this.mask; i++) {
-            if (this.index[i * 3 + 2] != EMPTY) {
-                used.set(i);
+    // ring columns holding anything, emptied on the GPU when the next dimension starts
+    public BitSet occupiedColumns() {
+        BitSet out = new BitSet(RING * RING);
+        for (int c = 0; c < RING * RING; c++) {
+            if (this.colMask[c] != 0) {
+                out.set(c);
             }
         }
-        return used;
+        return out;
     }
 
-    public BitSet dirtyIndex() {
-        return this.dirtyIndex;
+    public BitSet dirtyDir() {
+        return this.dirtyDir;
     }
 
     public BitSet dirtyData() {
         return this.dirtyData;
     }
 
-    // [from, to), 3 ints each
-    public void writeIndex(int from, int to, IntBuffer out) {
-        out.put(this.index, from * 3, (to - from) * 3);
+    // [from, to) ring columns, DIR_INTS each
+    public void writeDir(int from, int to, IntBuffer out) {
+        for (int c = from; c < to; c++) {
+            long mask = this.colMask[c];
+            if (mask == 0) {
+                out.put(0).put(0).put(0).put(0);
+            } else {
+                out.put(this.colBase[c]).put((int) mask).put((int) (mask >>> 32)).put(this.colTag[c]);
+            }
+        }
     }
 
-    // [from, to), CELLS ints each, free slots -1
+    // [from, to), CELLS ints each, free slots 0
     public void writeData(int from, int to, IntBuffer out) {
-        for (int gpu = from; gpu < to; gpu++) {
-            int store = this.gpuToStore[gpu];
+        for (int slot = from; slot < to; slot++) {
+            int store = slot < this.slots ? this.slotStore[slot] : -1;
             if (store < 0) {
                 for (int c = 0; c < CELLS; c++) {
-                    out.put(EMPTY);
+                    out.put(0);
                 }
             } else {
                 out.put(this.storeData, store * CELLS, CELLS);

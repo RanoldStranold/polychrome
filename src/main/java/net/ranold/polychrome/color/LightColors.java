@@ -582,7 +582,7 @@ public final class LightColors {
         for (int id = 0; id < stateCount; id++) {
             BlockState state = Block.BLOCK_STATE_REGISTRY.byId(id);
             if (state != null) {
-                sources[id] = HueField.source(state.getLightEmission(), rgbByState[id]);
+                sources[id] = HueField.source(state.getLightEmission(), rgbByState[id], keepOwn(state));
             }
         }
         colorByState = rgbByState;
@@ -702,7 +702,7 @@ public final class LightColors {
         }
         for (CompiledRule rule : table.rules()) {
             if (rule.match().get(id) && matches(rule, around)) {
-                return HueField.source(state.getLightEmission(), rule.rgb());
+                return HueField.source(state.getLightEmission(), rule.rgb(), keepOwn(state));
             }
         }
         return sourceOf(state);
@@ -862,5 +862,20 @@ public final class LightColors {
         }
         int id = Block.getId(state);
         return id >= 0 && id < table.length ? table[id] : 0;
+    }
+
+    // anything smaller than a full cube (torch, lantern, slab lamp) keeps its color in its own block. full cubes
+    // (glowstone, glass lamps) and fluids dont. real shape, not canOcclude: modded slab lamps occlude, glass lamps dont
+    private static boolean keepOwn(BlockState state) {
+        if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
+            return false;
+        }
+        try {
+            return !Block.isShapeFullBlock(state.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,
+                    net.minecraft.core.BlockPos.ZERO));
+        } catch (RuntimeException e) {
+            // modded shapes that read the world
+            return !state.canOcclude();
+        }
     }
 }

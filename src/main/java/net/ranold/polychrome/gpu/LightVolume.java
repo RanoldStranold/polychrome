@@ -8,6 +8,7 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.UniformType;
+import it.unimi.dsi.fastutil.ints.Int2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -17,11 +18,13 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 import net.ranold.polychrome.Polychrome;
+import net.minecraft.core.SectionPos;
 import net.ranold.polychrome.field.HueField;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
@@ -60,13 +63,33 @@ public final class LightVolume {
     // 1 = full color, distant shader uses it too
     public static final float SATURATION = 1.0f;
 
-    private record Update(long key, int @Nullable [] packed) {
+    private record Update(long key, int @Nullable [] packed, boolean dynamic) {
     }
 
+    // color waiting for its mesh (MeshSync): oldest first
+    private record Held(int @Nullable [] packed, long after, long since) {
+    }
+
+    // held color waits for its mesh however long the section stays out of view (old mesh with old color is right).
+    // safety net only: a section that never gets a mesh (missed hook) lets its color through after this
+    private static final long HOLD_LIMIT = 60_000_000_000L;
+    // a light changing every tick out of view: older entries go (shown already merges them, so nothing goes uncolored)
+    private static final int HOLD_QUEUE = 8;
+    // diagnostics
+    private long holds, capReleases, queueDrops, heldBytesPeak;
+    private int heldPeak, heldEntriesPeak;
+
     private final ConcurrentLinkedQueue<Update> incoming = new ConcurrentLinkedQueue<>();
+    // tests: every update waits this many frames, so the flash test can show it sees late color
+    private static volatile int testDelayFrames;
+    private record Late(Update update, long frame) {
+    }
+    private final ArrayDeque<Late> late = new ArrayDeque<>();
+    private long frameCount;
 
     // every lit section, on the GPU or not
     private final Long2ObjectMap<int[]> sections = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectMap<ArrayDeque<Held>> held = new Long2ObjectOpenHashMap<>();
     private final Long2IntMap resident = new Long2IntOpenHashMap();
     // missing or stale on the GPU
     private final LongOpenHashSet pending = new LongOpenHashSet();
@@ -92,19 +115,71 @@ public final class LightVolume {
         this.clearResidency();
     }
 
+    // diagnostics: print every sync event
+    public static volatile boolean trace;
+    private static long traceFrame;
+
+    static void trace(String what, long key, long a, long b) {
+        if (trace) {
+            System.out.println("[polychrome-trace] f" + traceFrame + " t" + (System.nanoTime() / 100_000 % 1_000_000) + " " + what + " "
+                    + HueField.sectionX(key) + "," + SectionPos.y(key) + "," + SectionPos.z(key) + " " + a + " " + b);
+        }
+    }
+
+    // lit cells, white ones, average hue of lit cells
+    private static String describeCells(int @Nullable [] cells) {
+        if (!trace || cells == null) {
+            return "";
+        }
+        int lit = 0, white = 0;
+        long r = 0, g = 0, b = 0;
+        for (int c : cells) {
+            if ((c >>> 24) == 0) {
+                continue;
+            }
+            lit++;
+            int cr = (c >> 16) & 0xFF, cg = (c >> 8) & 0xFF, cb = c & 0xFF;
+            r += cr;
+            g += cg;
+            b += cb;
+            if (cr > 0xE0 && cg > 0xE0 && cb > 0xE0) {
+                white++;
+            }
+        }
+        return lit == 0 ? "[0]" : String.format(java.util.Locale.ROOT, "[%d lit %d white %02X%02X%02X]", lit, white, r / lit, g / lit, b / lit);
+    }
+
+    public static void setTestDelayFrames(int frames) {
+        testDelayFrames = frames;
+    }
+
+    private @Nullable Update nextUpdate() {
+        if (testDelayFrames <= 0 && this.late.isEmpty()) {
+            return this.incoming.poll();
+        }
+        Update update;
+        while ((update = this.incoming.poll()) != null) {
+            this.late.add(new Late(update, this.frameCount));
+        }
+        Late first = this.late.peekFirst();
+        return first != null && first.frame() <= this.frameCount - testDelayFrames ? this.late.pollFirst().update() : null;
+    }
+
     public void uploadEverythingNextFrame() {
         this.uploadEverything = true;
     }
 
-    // from the hue worker, null = no light anymore
-    public void publish(long key, int @Nullable [] packed) {
-        this.incoming.add(new Update(key, packed));
+    // from the hue worker, null = no light anymore. dynamic = only dynamic light changed
+    public void publish(long key, int @Nullable [] packed, boolean dynamic) {
+        this.incoming.add(new Update(key, packed, dynamic));
     }
 
     // world changed etc
     public void reset() {
         this.incoming.clear();
         this.sections.clear();
+        this.held.clear();
+        MeshSync.reset();
         this.pending.clear();
         this.clearResidency();
     }
@@ -158,17 +233,143 @@ public final class LightVolume {
     }
 
     private void applyIncoming() {
+        MeshSync.drain(Thread.currentThread());
+        this.frameCount++;
+        traceFrame = this.frameCount;
         Update update;
-        while ((update = this.incoming.poll()) != null) {
-            if (update.packed() == null) {
-                this.sections.remove(update.key());
-                this.evict(update.key());
-                this.pending.remove(update.key());
-            } else {
-                this.sections.put(update.key(), update.packed());
-                this.pending.add(update.key());
+        while ((update = this.nextUpdate()) != null) {
+            long key = update.key();
+            // any light change (placed, broken, held): the mesh with the new light is not drawn yet
+            long after = MeshSync.waitingFor(key);
+            ArrayDeque<Held> waiting = this.held.get(key);
+            if (MeshSync.none(after) && waiting != null && !waiting.isEmpty() && MeshSync.active()) {
+                // request dropped as stale (vanilla, long out of view) but the mesh still has the old light
+                after = waiting.peekLast().after();
+            }
+            if (!MeshSync.none(after)) {
+                trace("hold" + (update.packed() == null ? " null" : "") + describeCells(update.packed()) + " shown" + describeCells(this.sections.get(key)), key, after, 0);
+                ArrayDeque<Held> queue = this.held.computeIfAbsent(key, k -> new ArrayDeque<>());
+                queue.addLast(new Held(update.packed(), after, System.nanoTime()));
+                if (queue.size() > HOLD_QUEUE) {
+                    queue.pollFirst();
+                    this.queueDrops++;
+                }
+                this.holds++;
+                this.heldPeak = Math.max(this.heldPeak, this.held.size());
+                // only color that goes away waits: light that is new may already be in a mesh started before the request
+                // (sodium reads light while building), and color with no light under it shows nothing
+                int[] shown = this.sections.get(key);
+                int[] merged = merge(shown, update.packed());
+                if (merged != shown) {
+                    this.apply(key, merged);
+                }
+                continue;
+            }
+            // newest data, already has the current dynamic light in it
+            trace("direct" + (update.packed() == null ? " null" : "") + describeCells(update.packed()), key, 0, 0);
+            this.held.remove(key);
+            this.apply(key, update.packed());
+        }
+        if (!this.held.isEmpty() && (this.frameCount & 63) == 0) {
+            long now = System.nanoTime();
+            int capped = 0, entries = 0;
+            long bytes = 0;
+            var it = this.held.long2ObjectEntrySet().iterator();
+            while (it.hasNext()) {
+                var entry = it.next();
+                ArrayDeque<Held> queue = entry.getValue();
+                for (Held held : queue) {
+                    entries++;
+                    bytes += held.packed() == null ? 0 : held.packed().length * 4L;
+                }
+                Held last = null;
+                while (!queue.isEmpty() && now - queue.peekFirst().since() > HOLD_LIMIT) {
+                    last = queue.pollFirst();
+                }
+                if (last != null) {
+                    trace("timeout", entry.getLongKey(), last.after(), 0);
+                    this.apply(entry.getLongKey(), withHeld(last.packed(), queue));
+                    capped++;
+                }
+                if (queue.isEmpty()) {
+                    it.remove();
+                }
+            }
+            this.heldEntriesPeak = Math.max(this.heldEntriesPeak, entries);
+            this.heldBytesPeak = Math.max(this.heldBytesPeak, bytes);
+            if (capped > 0) {
+                this.capReleases += capped;
+                Polychrome.LOGGER.info("Released held light color of {} sections after 60 s without a new mesh", capped);
             }
         }
+    }
+
+    // the renderer swapped in a mesh started at submitted: the newest color waiting for an older request goes with it.
+    // sodium: runs in level extract, before onFrame uploads. vanilla: after drawing, uploaded next frame before drawing
+    void meshLanded(long key, long submitted) {
+        ArrayDeque<Held> queue = this.held.get(key);
+        if (queue == null) {
+            trace("land none", key, submitted, 0);
+            return;
+        }
+        Held release = null;
+        while (!queue.isEmpty() && queue.peekFirst().after() < submitted) {
+            release = queue.pollFirst();
+        }
+        trace("land" + (release != null ? " release" + (release.packed() == null ? " null" : "") : ""), key, submitted, queue.size());
+        if (release != null) {
+            this.apply(key, withHeld(release.packed(), queue));
+        }
+        if (queue.isEmpty()) {
+            this.held.remove(key);
+        }
+    }
+
+    // released data plus light of updates still held: otherwise newly lit cells of a newer update lose color until it lands
+    private static int @Nullable [] withHeld(int @Nullable [] released, ArrayDeque<Held> queue) {
+        int[] shown = released;
+        for (Held next : queue) {
+            shown = merge(shown, next.packed());
+        }
+        return shown;
+    }
+
+    // cells lit in either, new hue where the new data lights the cell. may show a new hue on old light for a few frames,
+    // never old light without color
+    private static int @Nullable [] merge(int @Nullable [] shown, int @Nullable [] next) {
+        if (next == null) {
+            return shown;
+        }
+        if (shown == null) {
+            return next;
+        }
+        int[] merged = new int[shown.length];
+        for (int i = 0; i < merged.length; i++) {
+            int old = shown[i], now = next[i];
+            merged[i] = (old | now) & 0xFF000000 | ((now >>> 24) != 0 ? now : old) & 0xFFFFFF;
+        }
+        return merged;
+    }
+
+    private void apply(long key, int @Nullable [] packed) {
+        if (packed == null) {
+            this.sections.remove(key);
+            this.evict(key);
+            this.pending.remove(key);
+        } else {
+            this.sections.put(key, packed);
+            this.pending.add(key);
+        }
+    }
+
+    // diagnostics
+    public int heldSections() {
+        return this.held.size();
+    }
+
+    public String holdStats() {
+        return "held now " + this.held.size() + ", peak " + this.heldPeak + " sections, " + this.heldEntriesPeak + " entries, " + this.heldBytesPeak / (1 << 20) + " MiB (sampled), holds " + this.holds + ", released by the 60 s cap "
+                + this.capReleases + ", queue drops " + this.queueDrops + ", empty marks " + MeshSync.emptyMarks();
     }
 
     // drop what left the window, queue everything inside it that isnt uploaded
@@ -354,6 +555,14 @@ public final class LightVolume {
     // raw GL programs (nvidium): header as uniforms at locations 120 / 121, pages and cells on texture units
     // 13 and 14. must match CL_RAW_GL in polychrome.glsl. puts the active texture unit back for GlStateManager's cache
     private int rawPages, rawCells;
+    // nvidium binds programs without our uniforms too: setting them there is a GL error
+    private final Int2BooleanOpenHashMap rawHasUniforms = new Int2BooleanOpenHashMap();
+    // set on nvidium shader loads (program ids get reused), cleared on the render thread
+    private static volatile boolean rawProgramsChanged;
+
+    public static void rawProgramsChanged() {
+        rawProgramsChanged = true;
+    }
     // last world header written, for raw GL
     private final int[] rawCamera = new int[4];
     private final float[] rawParams = new float[4];
@@ -367,7 +576,14 @@ public final class LightVolume {
             this.rawPages = GL11C.glGenTextures();
             this.rawCells = GL11C.glGenTextures();
         }
+        if (rawProgramsChanged) {
+            rawProgramsChanged = false;
+            this.rawHasUniforms.clear();
+        }
         int program = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
+        if (!this.rawHasUniforms.computeIfAbsent(program, p -> GL20C.glGetUniformLocation(p, "CL_Camera") == 120)) {
+            return;
+        }
         GL41C.glProgramUniform4i(program, 120, this.rawCamera[0], this.rawCamera[1], this.rawCamera[2], this.rawCamera[3]);
         GL41C.glProgramUniform4f(program, 121, this.rawParams[0], this.rawParams[1], this.rawParams[2], this.rawParams[3]);
         int previous = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
@@ -404,44 +620,56 @@ public final class LightVolume {
         return this.sections.size();
     }
 
+    // tests: hash of every shown section's cells (render thread), to compare two builds
+    public String testHash() {
+        long[] keys = this.sections.keySet().toLongArray();
+        java.util.Arrays.sort(keys);
+        long h = 1125899906842597L;
+        for (long key : keys) {
+            h = h * 31 + key;
+            int[] data = this.sections.get(key);
+            h = h * 31 + (data == null ? 0 : java.util.Arrays.hashCode(data));
+        }
+        return keys.length + " sections, hash " + Long.toHexString(h);
+    }
+
     // render thread. 0xRRGGBB hue at a block's center, brightest channel 255, white where unlit. must match
     // cl_hue + the saturation mix in polychrome.glsl. reads the cpu copy, so a fresh section counts a frame
     // before its upload. no allocation
     public int hueAt(int x, int y, int z) {
-        // cl_hue at the block center: s = (x + 0.5) / 2 - 0.5
-        float sx = x * 0.5f - 0.25f, sy = y * 0.5f - 0.25f, sz = z * 0.5f - 0.25f;
+        // cl_hue at the block center: only the block itself, white if unlit
+        int[] data = this.sections.get(HueField.sectionKey(x >> 4, y >> 4, z >> 4));
+        int packed = data == null ? 0 : data[HueField.coarseIndex(x, y, z)];
+        int bit = (x & 1) | (y & 1) << 1 | (z & 1) << 2;
+        if ((packed >>> (24 + bit) & 1) == 0) {
+            return 0xFFFFFF;
+        }
+        float r = (packed >> 16) & 0xFF, g = (packed >> 8) & 0xFF, b = packed & 0xFF;
+        float peak = Math.max(r, Math.max(g, b));
+        return channel(r / peak, SATURATION) << 16 | channel(g / peak, SATURATION) << 8 | channel(b / peak, SATURATION);
+    }
+
+    // cl_hue's mix at any world position before the saturation mix (r, g, b, brightest 1), null where no lit
+    // block is near. render thread
+    public float @Nullable [] sample(double px, double py, double pz) {
+        double sx = px - 0.5, sy = py - 0.5, sz = pz - 0.5;
         int bx = (int) Math.floor(sx), by = (int) Math.floor(sy), bz = (int) Math.floor(sz);
-        float fx = sx - bx, fy = sy - by, fz = sz - bz;
+        float fx = (float) (sx - bx), fy = (float) (sy - by), fz = (float) (sz - bz);
         float r = 0, g = 0, b = 0;
-        long lastKey = Long.MIN_VALUE;
-        int[] data = null;
         for (int i = 0; i < 8; i++) {
-            int cx = bx + (i & 1), cy = by + ((i >> 1) & 1), cz = bz + ((i >> 2) & 1);
-            long key = HueField.sectionKey(cx >> 3, cy >> 3, cz >> 3);
-            if (key != lastKey) {
-                lastKey = key;
-                data = this.sections.get(key);
-            }
-            if (data == null) {
-                continue;
-            }
-            int packed = data[((cy & 7) << 6) | ((cz & 7) << 3) | (cx & 7)];
-            if (packed == 0) {
+            int x = bx + (i & 1), y = by + ((i >> 1) & 1), z = bz + ((i >> 2) & 1);
+            int[] data = this.sections.get(HueField.sectionKey(x >> 4, y >> 4, z >> 4));
+            int packed = data == null ? 0 : data[HueField.coarseIndex(x, y, z)];
+            if ((packed >>> (24 + ((x & 1) | (y & 1) << 1 | (z & 1) << 2)) & 1) == 0) {
                 continue;
             }
             float w = ((i & 1) == 0 ? 1 - fx : fx) * (((i >> 1) & 1) == 0 ? 1 - fy : fy) * (((i >> 2) & 1) == 0 ? 1 - fz : fz);
-            float scale = Math.scalb(w, (packed >>> 27) - 24);
-            r += (packed & 511) * scale;
-            g += ((packed >>> 9) & 511) * scale;
-            b += ((packed >>> 18) & 511) * scale;
+            r += ((packed >> 16) & 0xFF) * w;
+            g += ((packed >> 8) & 0xFF) * w;
+            b += (packed & 0xFF) * w;
         }
         float peak = Math.max(r, Math.max(g, b));
-        if (peak <= 0) {
-            return 0xFFFFFF;
-        }
-        // fade to white below CL_PRESENCE, then the saturation mix
-        float presence = Math.min(peak / 1.0e-3f, 1f) * SATURATION;
-        return channel(r / peak, presence) << 16 | channel(g / peak, presence) << 8 | channel(b / peak, presence);
+        return peak <= 0 ? null : new float[]{r / peak, g / peak, b / peak};
     }
 
     private static int channel(float hue, float amount) {

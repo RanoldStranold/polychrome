@@ -31,3 +31,9 @@ FABRIC-TEMPLATE-BUILD-FIX.md
 # Third-party reference sources
 R&D/
 docs/
+
+# Tests and test blocks (local only)
+src/gametest/
+src/packtest/
+src/test/
+src/testblocks/

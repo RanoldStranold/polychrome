@@ -25,8 +25,11 @@ public final class ShaderPatcher {
     private ShaderPatcher() {
     }
 
-    // only vertex shaders sample the lightmap
+    // only vertex shaders sample the lightmap (distant horizons: both, its own patch)
     public static String patch(Identifier id, boolean vertex, String source) {
+        if (Polychrome.distantHorizons() && id.getNamespace().equals("distanthorizons")) {
+            return net.ranold.polychrome.compat.DhCompat.patchShader(id, source);
+        }
         if (!vertex) {
             return source;
         }

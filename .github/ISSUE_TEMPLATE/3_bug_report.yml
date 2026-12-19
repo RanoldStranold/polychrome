@@ -8,7 +8,17 @@ body:
     attributes:
       label: "Mod Version"
       description: "What version of Polychrome are you using?"
-      placeholder: "e.g., 0.1-ALPHA"
+      placeholder: "e.g., 1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: minecraft-version
+    attributes:
+      label: "Minecraft Version"
+      description: "Which version of the game are you playing?"
+      options:
+        - "26.3 (Fabric)"
+        - "1.21.1 (NeoForge)"
     validations:
       required: true
   - type: input

@@ -1,6 +1,7 @@
 plugins {
     id 'net.fabricmc.fabric-loom' version '1.19.3'
     id 'maven-publish'
+    id 'me.modmuss50.mod-publish-plugin' version '2.2.1'
 }
 
 version = project.mod_version
@@ -36,6 +37,11 @@ sourceSets {
     packtest {
         compileClasspath += main.compileClasspath + main.output
         runtimeClasspath += main.runtimeClasspath + main.output + testblocks.output
+        // the version helper the game tests use (Game.java), compiled in here too
+        java {
+            srcDir 'src/gametest/java'
+            include 'net/ranold/polychrome/packtest/**', 'net/ranold/polychrome/gametest/Game.java'
+        }
     }
 }
 
@@ -120,6 +126,9 @@ dependencies {
     // Comment out for full game test runs: its workers race the game's structure cache and crash
     // world creation (ConcurrentModificationException in StructureTemplate$Palette.blocks).
     localRuntime("maven.modrinth:voxy-worldgen:FZLopf8z") { transitive = false }
+    // Distant Horizons 3.4.1: LOD terrain, the far color store tints it. Off while Voxy is on (one LOD mod at a time):
+    // swap the Voxy lines above for this one for DH runs (DhFarGameTest skips itself without it).
+    // localRuntime("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
     // Nvidium: NVIDIA mesh shader terrain in place of Sodium's. Off by default: when on, every test draws through it.
     // 0.4.4-beta7-26.3 needs exactly Sodium 0.9.2, so swap Sodium too when turning it on.
     // localRuntime("maven.modrinth:nvidium:8mVK1zbk") { transitive = false }
@@ -127,6 +136,8 @@ dependencies {
     // Sodium (quality page option) and Mod Menu (fallback settings screen): compiled against, both optional.
     compileOnly "maven.modrinth:sodium:mc26.3-0.9.3-beta.1-fabric"
     compileOnly "maven.modrinth:modmenu:21.0.0"
+    compileOnly("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
+    gametestCompileOnly("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
 
     // LambDynamicLights: compiled against for dynamic light color, optional when the mod runs. Its
     // API and loader library are jars inside its jar; the compiler needs those too.
@@ -154,11 +165,6 @@ dependencies {
             "ok-zoomer:g9ICu3fu",
             // Screencopy: screenshots go to the clipboard too (needs Cloth Config, already above).
             "screencopy:S3BqK7ib",
-            // BetterEnd and BetterNether (new lit blocks in both dimensions), with their libraries.
-            "betterend:Go0dQ8pN",
-            "betternether:josAMKGC",
-            "bclib:FpnxxHRL",
-            "worldweaver:ixihXZiM",
     ].each { localRuntime("maven.modrinth:${it}") { transitive = false } }
 }
 
@@ -182,6 +188,16 @@ tasks.register("acceptPackTestEula") {
 }
 tasks.matching { it.name == "runClientPackTest" }.configureEach {
     dependsOn "cleanPackTestRun", "acceptPackTestEula"
+}
+// feature check silent too: its run folder is made fresh, so write the volume right before launch
+tasks.matching { it.name == "runClientGameTest" }.configureEach {
+    doFirst {
+        def dir = file("build/run/clientGameTest")
+        dir.mkdirs()
+        def options = new File(dir, "options.txt")
+        def lines = options.exists() ? options.readLines().findAll { !it.startsWith("soundCategory_master:") } : []
+        options.text = (lines + 'soundCategory_master:0.0').join(System.lineSeparator()) + System.lineSeparator()
+    }
 }
 
 processResources {
@@ -229,5 +245,39 @@ publishing {
         }
     }
     repositories {
+    }
+}
+
+// release upload: ./gradlew publishModrinth. version shown without -ALPHA/-BETA, the tag sets the release type
+// (matches the uploads made by hand). token in ~/.gradle/gradle.properties; without it this is a dry run
+def releaseTag = mod_version.find(/(?i)-(alpha|beta)$/)
+def releaseNumber = releaseTag ? mod_version - releaseTag : mod_version
+def changelogFile = "R&D/changelog/changelog-${mod_version}.md"
+
+publishMods {
+    file = tasks.named('jar', Jar).flatMap { it.archiveFile }
+    version = releaseNumber
+    displayName = "POLYCHROME-${mod_version}-${minecraft_version}"
+    type = releaseTag?.toLowerCase() == '-alpha' ? ALPHA : releaseTag?.toLowerCase() == '-beta' ? BETA : STABLE
+    changelog = providers.fileContents(layout.projectDirectory.file(changelogFile)).asText
+    modLoaders.add('fabric')
+    // -PdryRun: check what would go up without uploading
+    dryRun = !providers.gradleProperty('modrinthToken').isPresent() || providers.gradleProperty('dryRun').isPresent()
+
+    modrinth {
+        accessToken = providers.gradleProperty('modrinthToken')
+        projectId = 'iBKxGrn1'
+        minecraftVersions.add(minecraft_version)
+        requires('fabric-api')
+        optional('sodium', 'modmenu', 'lambdynamiclights')
+    }
+}
+
+tasks.matching { it.name in ['publishMods', 'publishModrinth'] }.configureEach {
+    def version = mod_version
+    doFirst {
+        if (version.contains('DEV')) {
+            throw new GradleException("refusing to publish dev build ${version}")
+        }
     }
 }

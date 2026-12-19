@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import net.minecraft.client.Minecraft;
 import net.ranold.polychrome.Polychrome;
+import net.ranold.polychrome.far.FarColors;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -21,6 +22,14 @@ public abstract class MixinFrontendRenderPass {
             at = @At("HEAD")
     )
     private void polychrome$bindVolume(String name, GpuTextureView view, GpuSampler sampler, CallbackInfo ci) {
+        if (view != null && name.equals("uLightMap")) {
+            // distant horizons' terrain: its lightmap is called that
+            FarColors far = Polychrome.far();
+            if (far != null) {
+                far.bind((RenderPass) this);
+            }
+            return;
+        }
         if (view == null || !(name.equals("Sampler2") || name.equals("u_LightTex"))) {
             return;
         }
