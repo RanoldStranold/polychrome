@@ -3,6 +3,7 @@ package net.ranold.polychrome.compat;
 import dev.lambdaurora.lambdynlights.LambDynLights;
 import dev.lambdaurora.lambdynlights.engine.source.DynamicLightSource;
 import dev.lambdaurora.lambdynlights.engine.source.EntityDynamicLightSource;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.FireflyParticle;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -32,6 +33,7 @@ public final class DynamicLightsCompat {
     private static final DynamicLight[] NONE = new DynamicLight[0];
     private static Field sourcesField;
     private static boolean failed;
+    private static boolean off;
     // LDL's Fast / Fastest modes refresh luminance only every 5-20 ticks, so a torch just put away (or
     // swapped for a dimmer light) still shines at its old level a moment: keep the color it last had. game thread
     private static final Map<DynamicLightSource, Integer> lastColor = new WeakHashMap<>();
@@ -45,6 +47,13 @@ public final class DynamicLightsCompat {
 
     // game thread
     public static DynamicLight[] gather() {
+        // switched off, LDL keeps its sources at their last brightness. while paused it hasn't taken the light away yet
+        if (!Minecraft.getInstance().isPaused()) {
+            off = !LambDynLights.get().config.getDynamicLightsMode().isEnabled();
+        }
+        if (off) {
+            return NONE;
+        }
         Set<DynamicLightSource> sources = sources();
         if (sources == null || sources.isEmpty()) {
             return NONE;
@@ -95,10 +104,10 @@ public final class DynamicLightsCompat {
     }
 
     // same order as LDL: fire first (always 15), then the brightest of held/carried items and the entity's own light.
-    // luminance 0 if nothing we read gives light
+    // luminance 0 if nothing read here gives light
     private static Pick colorOf(Entity entity) {
         if (entity.isOnFire()) {
-            return new Pick(LightColors.colorOf(Blocks.FIRE.defaultBlockState()), 15);
+            return new Pick(Polychrome.FIRE_TYPES ? FireTypes.color(entity) : LightColors.colorOf(Blocks.FIRE.defaultBlockState()), 15);
         }
         int best = -1, bestRgb = LightColors.white();
         // own light (blaze, magma cube) if its type has a color
@@ -124,7 +133,7 @@ public final class DynamicLightsCompat {
                 bestRgb = LightColors.colorOf(block);
             }
         }
-        // something we dont read (glowing effect, another mod) gives 0: white
+        // something not read here (glowing effect, another mod) gives 0: white
         return new Pick(bestRgb, Math.max(best, 0));
     }
 

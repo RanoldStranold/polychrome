@@ -5,7 +5,7 @@ import net.minecraft.network.chat.Component;
 
 import java.util.Arrays;
 
-// dev only, J key. same view with tint on / off / near off / distant off, 3 rounds in rotating order,
+// dev only, Alt + J. same view with tint on / off / near off / distant off, 3 rounds in rotating order,
 // median frame time to chat. stand still ~10s
 final class FrameBenchmark {
 
@@ -52,7 +52,7 @@ final class FrameBenchmark {
             times[frame - WARMUP] = now - last;
         }
         last = now;
-        if (++frame < WARMUP + FRAMES + 1) {
+        if (++frame < WARMUP + FRAMES) {
             return;
         }
         long[] sorted = times.clone();

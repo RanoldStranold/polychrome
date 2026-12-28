@@ -37,11 +37,9 @@ import java.util.Comparator;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-// block state -> light color, from assets/<ns>/polychrome/light_colors/*.json.
-// keys: block id, state id[prop=value], or #tag. a higher pack always wins; inside one pack a dimension's
-// keys beat the base's, then the most specific key wins (state > block > tag). an entry that fails to
-// resolve falls back to the pack below. replace drops what came before, sets resolve after all packs merge.
-// "rules": a light's color by its neighbors, first match wins (higher packs first), plain colors otherwise
+// block state -> light color, from assets/<ns>/polychrome/light_colors/*.json. keys: block id, state id[prop=value], #tag.
+// higher pack wins, then dimension over base, then state > block > tag. an entry that fails to resolve uses the pack below.
+// "rules": color by neighbors, first match wins
 public final class LightColors {
 
     public static final String DIRECTORY = "polychrome/light_colors";
@@ -864,11 +862,11 @@ public final class LightColors {
         return id >= 0 && id < table.length ? table[id] : 0;
     }
 
-    // anything smaller than a full cube (torch, lantern, slab lamp) keeps its color in its own block. full cubes
-    // (glowstone, glass lamps) and fluids dont. real shape, not canOcclude: modded slab lamps occlude, glass lamps dont
+    // fluids and anything smaller than a full cube keep their color in their own block: faces beside lava touch only lava.
+    // real shape, not canOcclude: modded slab lamps occlude, glass lamps dont
     private static boolean keepOwn(BlockState state) {
         if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
-            return false;
+            return true;
         }
         try {
             return !Block.isShapeFullBlock(state.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,

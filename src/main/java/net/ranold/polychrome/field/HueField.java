@@ -13,11 +13,8 @@ import org.jspecify.annotations.Nullable;
 import java.util.Arrays;
 import java.util.function.LongConsumer;
 
-// colored block light. the level spreads like vanilla block light (opacity, full faces, also two partial faces
-// that cover each other), so it only goes where the engine's light goes. the hue of a block = mix of its
-// strictly brighter neighbors (weight level^2) and its own emission, stained glass tints what enters it.
-// only the hue is used, brightness comes from whatever engine filled the client's block light.
-// not thread safe, HueWorker owns it. a block's light: level << 24 | rgb (brightest channel 255)
+// colored block light: level spreads like vanilla, hue = mix of strictly brighter neighbors (weight level^2) and own emission.
+// only the hue is used, never the level. a block: level << 24 | rgb (brightest channel 255). HueWorker thread only
 public final class HueField {
 
     // lit but color unknown. 0 = no light
@@ -547,8 +544,8 @@ public final class HueField {
     }
 
     private static byte @Nullable [] packLevels(byte @Nullable [] levels) {
-        if (levels == null) {
-            return null;
+        if (levels == null || levels.length == 2048) {
+            return levels;  // two per byte already
         }
         byte[] out = new byte[2048];
         for (int i = 0; i < 2048; i++) {
@@ -711,6 +708,9 @@ public final class HueField {
                 }
             }
             this.queued = 0;
+            if (this.columnQueue != null) {
+                this.columnQueue.clear();
+            }
             this.nearestBucket = 0;
             while (!waiting.isEmpty()) {
                 long key = waiting.dequeueLong();
@@ -743,6 +743,7 @@ public final class HueField {
     }
 
     private void loadSection0(int sx, int sy, int sz, byte @Nullable [] levels, Int2IntMap sources, @Nullable Blocks blocks) {
+        this.settle();
         long key = sectionKey(sx, sy, sz);
         if (this.sections.containsKey(key)) {
             this.unloadSection(sx, sy, sz);
@@ -778,6 +779,7 @@ public final class HueField {
     public void setBlocks(int sx, int sy, int sz, Blocks blocks) {
         Section section = this.sections.get(sectionKey(sx, sy, sz));
         if (section != null && !section.known) {
+            this.settle();
             this.makeKnown(section, blocks, 1);
         }
     }
@@ -857,7 +859,7 @@ public final class HueField {
         }
         this.changed.push(section, index, 0);
         this.emit(section, index);
-        this.propagate();
+        this.edited();
     }
 
     // id = info() / flags()
@@ -907,13 +909,41 @@ public final class HueField {
             }
         }
         this.emit(section, index);
-        this.propagate();
+        this.edited();
+    }
+
+    // changes wait for settle(): one flood for all of them
+    private boolean batching, unsettled;
+
+    void batchEdits() {
+        this.batching = true;
+    }
+
+    private void edited() {
+        if (this.batching) {
+            this.unsettled = true;
+        } else {
+            this.propagate();
+        }
+    }
+
+    // before anything reads the field, and before sections come or go
+    void settle() {
+        if (this.unsettled) {
+            this.unsettled = false;
+            this.propagate();
+        }
     }
 
     private void hold(boolean lightWentDown) {
         if (lightWentDown && this.holdSince == 0) {
             this.holdSince = System.nanoTime() | 1;
         }
+    }
+
+    // the engine is done with every block change so far: no new light left to wait for
+    void endHold() {
+        this.holdSince = 0;
     }
 
     // repacks every section a changed dynamic light reaches, before or now. nothing recomputed
@@ -951,6 +981,7 @@ public final class HueField {
 
     // light that came through it from outside goes out with it
     public void unloadSection(int sx, int sy, int sz) {
+        this.settle();
         long key = sectionKey(sx, sy, sz);
         Section removed = this.sections.remove(key);
         if (removed == null) {
@@ -1027,10 +1058,39 @@ public final class HueField {
             int bucket = Math.min(distance, QUEUE_BUCKETS - 1);
             this.queue[bucket].enqueue(key);
             this.queued++;
+            if (this.columnQueue != null) {
+                this.columnQueue.addTo(columnKey(key), 1);
+            }
             this.nearestBucket = Math.min(this.nearestBucket, bucket);
         }
     }
 
+
+    // queued sections per column, null = not asked for
+    private it.unimi.dsi.fastutil.longs.@org.jspecify.annotations.Nullable Long2IntOpenHashMap columnQueue;
+
+    public void trackColumns() {
+        this.columnQueue = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+    }
+
+    private static long columnKey(long section) {
+        return sectionKey(sectionX(section), 0, sectionZ(section));
+    }
+
+    // nothing left to seed in this column and the 8 around it
+    public boolean columnSettled(int cx, int cz) {
+        if (this.queued == 0) {
+            return true;
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (this.columnQueue.get(sectionKey(cx + dx, 0, cz + dz)) > 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 
     public boolean hasWork() {
         return this.queued > 0;
@@ -1052,6 +1112,7 @@ public final class HueField {
 
     // nearest first, up to maxSections. true if work is left
     public boolean process(int maxSections) {
+        this.settle();
         int done = 0;
         while (this.queued > 0 && done < maxSections) {
             while (this.queue[this.nearestBucket].isEmpty()) {
@@ -1059,6 +1120,9 @@ public final class HueField {
             }
             long key = this.queue[this.nearestBucket].dequeueLong();
             this.queued--;
+            if (this.columnQueue != null && this.columnQueue.addTo(columnKey(key), -1) == 1) {
+                this.columnQueue.remove(columnKey(key));
+            }
             Section section = this.sections.get(key);
             if (section == null) {
                 continue;
@@ -1263,10 +1327,8 @@ public final class HueField {
         }
     }
 
-    // wide blends: every block keeps its two strongest lights, each as a color and that light's own level there
-    // (vanilla's rule per light). entry = color id << 4 | level, word = stronger << 16 | weaker, 0 = none.
-    // every light loses the same per step and all stop at level 0, so the two strongest stay the strongest wherever
-    // they go and any order of edits ends the same. glass recolors, never dims (like vanilla)
+    // wide blends: every block keeps its two strongest lights. entry = color id << 4 | level,
+    // word = stronger << 16 | weaker, 0 = none. glass recolors, never dims
     private void chanEmit(Section section, int index) {
         int s = section.source(index);
         if (s == 0) {
@@ -1285,9 +1347,23 @@ public final class HueField {
         return (a & 15) > (b & 15) || ((a & 15) == (b & 15) && a > b);
     }
 
+    // merging this entry into the word would change nothing. word as merge() returns it: two colors, stronger first
+    private static boolean holds(int word, int entry) {
+        if (entry == 0) {
+            return true;
+        }
+        int e0 = word >>> 16, e1 = word & 0xFFFF;
+        if (e0 >> 4 == entry >> 4) {
+            return e0 >= entry;
+        }
+        if (e1 >> 4 == entry >> 4) {
+            return e1 >= entry;
+        }
+        return e1 != 0 && !better(entry, e1);
+    }
+
     // the two strongest of a word plus up to two more entries, one per color (its highest level). unrolled, no
-    // allocation (hot: called per neighbor per channel step); same pair order as the loop it replaced, MergeTest
-    // compares it with that loop
+    // allocation (hot: called per neighbor per channel step). pair order is fixed: changing it changes results
     static int merge(int word, int x, int y) {
         int e0 = word >>> 16, e1 = word & 0xFFFF, e2 = x, e3 = y;
         if (e0 != 0 && e1 != 0 && (e0 >> 4) == (e1 >> 4)) {
@@ -1498,7 +1574,11 @@ public final class HueField {
                     continue;
                 }
                 int cur = other.chan(ni);
-                int next = merge(cur, carry(word >>> 16, to), carry(word & 0xFFFF, to));
+                int in1 = carry(word >>> 16, to), in2 = carry(word & 0xFFFF, to);
+                if (holds(cur, in1) && holds(cur, in2)) {
+                    continue;
+                }
+                int next = merge(cur, in1, in2);
                 if (next != cur) {
                     this.chanSet(other, ni, next);
                     inc.push(other, ni, 0);
@@ -1521,7 +1601,7 @@ public final class HueField {
         if (word == 0) {
             return 0;
         }
-        // same sums in the same order as before (stronger first), no array per call
+        // stronger first, no array per call
         float r = 0, g = 0, b = 0;
         int entry = word >>> 16;
         if (entry != 0) {
@@ -1552,8 +1632,23 @@ public final class HueField {
         return Math.round(r / max * 255) << 16 | Math.round(g / max * 255) << 8 | Math.round(b / max * 255);
     }
 
+    // false once a hue pass was skipped (see huePass)
+    private boolean huesKept = true;
+
     // blend setting changed: every lit section's hue is redone at the next pack
     public void blendChanged() {
+        this.settle();
+        if (blend == 1 && !this.huesKept) {
+            this.huesKept = true;
+            for (Section section : this.sections.values()) {
+                for (int i = 0; section.lit() && i < 4096; i++) {
+                    if (section.light(i) != 0) {
+                        this.changed.push(section, i, 0);
+                    }
+                }
+            }
+            this.huePass();
+        }
         for (Section section : this.sections.values()) {
             if (section.lit()) {
                 this.touch(section);
@@ -1585,6 +1680,9 @@ public final class HueField {
     // hue of every block whose light changed and of its neighbors, brightest first: a block mixes only brighter
     // ones, so each is done once, after everything it mixes
     private void huePass() {
+        // wide blends read the channel words, nothing reads this hue
+        boolean hues = !CHANNELS || blend == 1;
+        this.huesKept &= hues;
         CellQueue ch = this.changed;
         while (!ch.isEmpty()) {
             Section section = ch.sections[ch.head];
@@ -1597,6 +1695,9 @@ public final class HueField {
             }
             if (CHANNELS) {
                 this.chanLitChanged(section, index);
+            }
+            if (!hues) {
+                continue;
             }
             this.markHue(section, index);
             int x = index & 15, y = index >> 8, z = (index >> 4) & 15;
@@ -1612,7 +1713,7 @@ public final class HueField {
                 this.markHue(other, cellIndex(nx, ny, nz));
             }
         }
-        for (int level = 15; level >= 1; level--) {
+        for (int level = hues ? 15 : 0; level >= 1; level--) {
             CellQueue q = this.hueQueue[level];
             while (!q.isEmpty()) {
                 Section section = q.sections[q.head];
@@ -1665,10 +1766,8 @@ public final class HueField {
         this.hueQueue[level(light)].push(section, index, 0);
     }
 
-    // strictly brighter neighbors light can come from (weight level^2), dimmer emitting neighbors pass their color
-    // (weight emission^2). a block that emits stores only the light passing through it (its own color is added by
-    // whoever reads it), and takes nothing from dimmer emitters, so a light walled in by others never colors them.
-    // a filter tints it
+    // strictly brighter neighbors (weight level^2), dimmer emitting ones pass their color (weight emission^2).
+    // an emitting block stores only light passing through it and takes nothing from dimmer emitters
     private int mix(Section section, int index, int level) {
         long r = 0, g = 0, b = 0;
         int source = section.source(index);
@@ -1855,8 +1954,10 @@ public final class HueField {
                 h = hue[(ny << 8) | (nz << 4) | nx];
             } else {
                 Section other = section.next[d];
-                int light = other == null ? 0 : other.light(cellIndex(nx, ny, nz));
-                h = light == 0 ? 0 : light & 0xFFFFFF;
+                int ni = cellIndex(nx, ny, nz);
+                int light = other == null ? 0 : other.light(ni);
+                int word = light == 0 || blend == 1 ? 0 : other.chan(ni);
+                h = light == 0 ? 0 : word != 0 ? chanHue(word) : light & 0xFFFFFF;
             }
             if (h != 0) {
                 r += (h >> 16) & 0xFF;
@@ -1993,11 +2094,15 @@ public final class HueField {
         return flat != null ? 16 + 4096 * 4 : bricks != null ? Bricks.bytes(bricks) : 0;
     }
 
-    // dynamic light only, skips ones already drained as dirty
+    // dynamic light only. call after drainDirty: what that still holds back waits here too, packing it would show
+    // the removed light's color gone early
     public void drainRepack(LongConsumer consumer) {
         var it = this.repack.iterator();
         while (it.hasNext()) {
-            consumer.accept(it.nextLong());
+            long key = it.nextLong();
+            if (this.holdSince == 0 || !this.dirty.contains(key)) {
+                consumer.accept(key);
+            }
         }
         this.repack.clear();
     }
@@ -2011,11 +2116,8 @@ public final class HueField {
         this.farDirty.clear();
     }
 
-    // half res: 512 cells, each = hue of its 2x2x2 blocks (weighted by brightness, brightest channel 255) in the
-    // low 24 bits, which of its 8 blocks are lit in the top 8 (bit = x&1 | (y&1) << 1 | (z&1) << 2). the shader
-    // mixes only lit blocks, so a wall's dark side never takes the other side's color.
-    // sources own blocks left out (lava shouldnt tint itself), except small lights (KEEP_OWN). dynamic lights mixed per block like LDL:
-    // level = max, color weighted by level^2. false if unloaded or no light
+    // half res: 512 cells, hue of 2x2x2 blocks in the low 24 bits, lit mask in the top 8 (bit = x&1 | (y&1) << 1 | (z&1) << 2).
+    // sources own blocks left out except KEEP_OWN. false if unloaded or no light
     public boolean pack(long key, int[] out) {
         this.packs++;
         Section section = this.sections.get(key);
@@ -2052,6 +2154,9 @@ public final class HueField {
                     level[e.getIntKey()] = 0;
                 }
             }
+        }
+        if (lights.length == 0) {
+            return packStill(h, level, out);
         }
         boolean any = false;
         for (int cy = 0; cy < 8; cy++) {
@@ -2090,7 +2195,40 @@ public final class HueField {
         return any;
     }
 
+    // block offsets inside a 2x2x2 cell, bit order of the lit mask
+    private static final int[] CELL_BLOCKS = {0, 1, 256, 257, 16, 17, 272, 273};
+
+    // no dynamic light near: same cells as the loop in pack()
+    private static boolean packStill(int[] h, int[] level, int[] out) {
+        boolean any = false;
+        for (int cell = 0; cell < 512; cell++) {
+            int base = (cell >> 6) << 9 | (cell >> 3 & 7) << 5 | (cell & 7) << 1;
+            int r = 0, g = 0, b = 0, mask = 0;
+            for (int o = 0; o < 8; o++) {
+                int i = base + CELL_BLOCKS[o];
+                int c = h[i];
+                int w = level[i];
+                if (c == 0 || w <= 0) {
+                    continue;
+                }
+                mask |= 1 << o;
+                r += (c >> 16 & 0xFF) * w;
+                g += (c >> 8 & 0xFF) * w;
+                b += (c & 0xFF) * w;
+            }
+            int packed = 0;
+            if (mask != 0) {
+                int max = Math.max(1, Math.max(r, Math.max(g, b)));
+                packed = mask << 24 | ((r * 255 + max / 2) / max) << 16 | ((g * 255 + max / 2) / max) << 8 | ((b * 255 + max / 2) / max);
+                any = true;
+            }
+            out[cell] = packed;
+        }
+        return any;
+    }
+
     private final int[] levelScratch = new int[4096];
+    private final long[] sourceBits = new long[64];
 
     // pack() cell -> r, g, b 0..1 (hue), null if no lit block in it
     public static float @Nullable [] unpackCell(int packed) {
@@ -2170,10 +2308,14 @@ public final class HueField {
         }
         float[] sum = new float[24];
         byte[] levels = section.levels;
-        boolean sources = !section.sources.isEmpty();
+        long[] own = this.sourceBits;
+        Arrays.fill(own, 0L);
+        for (Int2IntMap.Entry e : section.sources.int2IntEntrySet()) {
+            own[e.getIntKey() >> 6] |= 1L << e.getIntKey();
+        }
         for (int i = 0; i < 4096; i++) {
             int h = hue[i];
-            if (h == 0 || (sources && section.sources.containsKey(i))) {
+            if (h == 0 || (own[i >> 6] >>> i & 1L) != 0) {
                 continue;
             }
             int cell = farIndex(i & 15, i >> 8, (i >> 4) & 15) * 3;

@@ -45,8 +45,19 @@ sourceSets {
     }
 }
 
+// Dev-only: benchmark in the normal game loop, `gradlew runClientBench`. Knows no light mod, needs worlds made for it.
+sourceSets {
+    bench {
+        compileClasspath += main.compileClasspath
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
+}
+
 loom {
     mods {
+        "polychrome-bench" {
+            sourceSet sourceSets.bench
+        }
         "polychrome" {
             sourceSet sourceSets.main
         }
@@ -60,6 +71,14 @@ loom {
     runs {
         client {
             source sourceSets.testblocks
+        }
+        clientBench {
+            client()
+            configName = "Client Bench"
+            source sourceSets.bench
+            runDir "build/run/clientBench"
+            // same player every launch: starts at the world's spawn point
+            programArgs "--width", "2560", "--height", "1440", "--username", "Bench"
         }
         // same as the feature check run, with the pack tests in place of the feature tests
         clientPackTest {
@@ -143,6 +162,9 @@ dependencies {
     // API and loader library are jars inside its jar; the compiler needs those too.
     lambDynLights("maven.modrinth:lambdynamiclights:rylKnJ4M") { transitive = false }
     compileOnly "maven.modrinth:lambdynamiclights:rylKnJ4M"
+    // prometheus 1.2.5 (library of soul fire'd): optional compat, which fire an entity burns with
+    compileOnly("maven.modrinth:7Z7a9JyH:YMP6hu6G") { transitive = false }
+    compileOnly("maven.modrinth:dQcfqGbl:j0Nxf5LZ") { transitive = false }
     compileOnly fileTree(layout.buildDirectory.dir("lambdynlights-nested")) { builtBy lambDynLightsNested }
     localRuntime "maven.modrinth:lambdynamiclights:rylKnJ4M"
 
@@ -278,6 +300,15 @@ tasks.matching { it.name in ['publishMods', 'publishModrinth'] }.configureEach {
     doFirst {
         if (version.contains('DEV')) {
             throw new GradleException("refusing to publish dev build ${version}")
+        }
+    }
+}
+
+// every test window 2560x1440, the test tool's default is 854x480
+loom {
+    runs {
+        clientGameTest {
+            programArgs "--width", "2560", "--height", "1440"
         }
     }
 }

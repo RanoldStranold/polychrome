@@ -14,7 +14,7 @@ import net.ranold.polychrome.Settings;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-// our on/off right under brightness on sodium's general page (3rd option of the first group: render
+// polychrome on/off under brightness on sodium's general page (3rd option of the first group: render
 // distance, simulation distance, brightness). only added when sodium is installed (PolychromeMixinPlugin).
 // require = 0: a sodium update just loses the option, the mod menu screen still has it
 @Mixin(value = SodiumConfigBuilder.class, remap = false)

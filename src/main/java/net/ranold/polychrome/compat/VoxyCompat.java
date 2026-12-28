@@ -56,7 +56,10 @@ public final class VoxyCompat {
                             cl_quadLevel = lodLevel;
                             #endif
                         """ + SETUP_ANCHOR)
-                .replace(LIGHT_LINE, "    vec4 tinting = cl_farTint(getLighting(lighting), lighting);");
+                .replace(LIGHT_LINE, "    vec4 tinting = getLighting(lighting);\n"
+                        // lava keeps its own look like near terrain: fully lit itself and its top lower than a full block
+                        + "    if ((lighting >> 4) != 15u || ((model.faceData[1] >> 16) & 63u) == 0u) {\n"
+                        + "        tinting = cl_farTint(tinting, lighting);\n    }");
     }
 
     // diagnostics
@@ -74,7 +77,7 @@ public final class VoxyCompat {
     }
 
     // a section handed to voxy's public raw ingest (voxygen builds LODs this way, never through
-    // tryAutoIngestChunk). voxy also uses it for block changes in loaded chunks: those are ours already
+    // tryAutoIngestChunk). voxy also uses it for block changes in loaded chunks: polychrome has those already
     public static void sectionIngested(Object worldId, LevelChunkSection section, int cx, int cy, int cz, @Nullable DataLayer blockLight) {
         FarIngest ingest = Polychrome.farIngest();
         ClientLevel level = Minecraft.getInstance().level;

@@ -51,11 +51,14 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
             mixins.addAll(List.of("MixinVoxyAutoIngest", "MixinVoxyRawIngest", "MixinVoxyRenderer", "MixinVoxyShaderLoader"));
         }
         if (FabricLoader.getInstance().isModLoaded("sodium")) {
-            mixins.add("MixinSodiumConfigBuilder");
+            mixins.addAll(List.of("MixinSodiumConfigBuilder", "MixinSodiumFluidRenderer"));
             boolean sync = sodiumHasMeshSyncTargets();
             MeshSync.supported(sync);
             if (sync) {
                 mixins.add("MixinSodiumRenderSectionManager");
+            }
+            if (sodiumHasChunkGateTargets()) {
+                mixins.add("MixinSodiumChunkGate");
             }
         } else if (!Boolean.getBoolean("polychrome.meshSyncOff")) {
             // vanilla renderer: same sync, stamps in nanos
@@ -63,6 +66,9 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
             mixins.addAll(List.of("MixinSectionUpdateTracker", "MixinRenderSection", "MixinSectionOcclusionGraph"));
         } else {
             MeshSync.supported(false);
+        }
+        if (FabricLoader.getInstance().isModLoaded("distanthorizons")) {
+            mixins.add("MixinDhLodDataBuilder");
         }
         if (FabricLoader.getInstance().isModLoaded("nvidium")) {
             mixins.addAll(List.of("MixinNvidiumShaderLoader", "MixinNvidiumShader"));
@@ -106,6 +112,15 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
                 && hasMethod(loader, section, "getChunkY", "()I")
                 && hasMethod(loader, section, "getChunkZ", "()I")
                 && hasField(loader, SODIUM + "compile/BuilderTaskOutput", "submitTime", "I");
+    }
+
+    // all or none, see MixinSodiumChunkGate
+    private static boolean sodiumHasChunkGateTargets() {
+        ClassLoader loader = PolychromeMixinPlugin.class.getClassLoader();
+        String manager = SODIUM + "RenderSectionManager";
+        return hasMethod(loader, manager, "onChunkAdded", "(II)V")
+                && hasMethod(loader, manager, "onChunkRemoved", "(II)V")
+                && hasMethod(loader, manager, "beforeSectionUpdates", "()V");
     }
 
     private static @Nullable ClassNode read(ClassLoader loader, String owner) {

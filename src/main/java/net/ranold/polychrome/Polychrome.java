@@ -34,6 +34,7 @@ import net.ranold.polychrome.far.FarColors;
 import net.ranold.polychrome.far.FarIngest;
 import net.ranold.polychrome.field.DynamicLight;
 import net.ranold.polychrome.field.HueWorker;
+import net.ranold.polychrome.gpu.ChunkGate;
 import net.ranold.polychrome.gpu.LightVolume;
 import net.ranold.polychrome.gpu.MeshSync;
 import org.jspecify.annotations.Nullable;
@@ -72,6 +73,9 @@ public final class Polychrome implements ClientModInitializer {
     private static final LongSet lightDirty = new LongOpenHashSet();
     private static long focus = Long.MIN_VALUE;
     public static final boolean DYNAMIC_LIGHTS = FabricLoader.getInstance().isModLoaded("lambdynlights");
+    // library of Soul Fire'd. the class too: other mods could use that id
+    public static final boolean FIRE_TYPES = FabricLoader.getInstance().isModLoaded("prometheus")
+            && Polychrome.class.getClassLoader().getResource("it/crystalnest/prometheus/api/FireManager.class") != null;
     private static DynamicLight[] dynamicLights = new DynamicLight[0];
     private static long dynamicNanos;
 
@@ -121,7 +125,7 @@ public final class Polychrome implements ClientModInitializer {
                 }
             }
             while (benchmark != null && benchmark.consumeClick()) {
-                if (!FrameBenchmark.running() && client.level != null) {
+                if (client.hasAltDown() && !FrameBenchmark.running() && client.level != null) {
                     FrameBenchmark.start();
                 }
             }
@@ -223,6 +227,7 @@ public final class Polychrome implements ClientModInitializer {
             return;
         }
         loadedChunks.remove(chunk.getPos().pack());
+        ChunkGate.unloaded(chunk.getPos().pack());
         worker.chunkUnloaded(chunk.getPos().x(), chunk.getPos().z(), chunk.getMinSectionY(), chunk.getSectionsCount());
     }
 
@@ -283,6 +288,7 @@ public final class Polychrome implements ClientModInitializer {
         worker = null;
         workerLevel = null;
         loadedChunks.clear();
+        ChunkGate.reset();
         lightDirty.clear();
         focus = Long.MIN_VALUE;
         dynamicLights = new DynamicLight[0];
@@ -423,11 +429,55 @@ public final class Polychrome implements ClientModInitializer {
     }
 
     private static final long WAIT_LIMIT = 8_000_000L;
+    private static final long EDIT_WAIT_LIMIT = 32_000_000L;
     // measuring: -Dpolychrome.noColorWait=true turns the wait off
     private static final boolean COLOR_WAIT = !Boolean.getBoolean("polychrome.noColorWait");
 
     public static String flushWaits() {
         return worker == null ? "no worker" : worker.waitStats();
+    }
+
+    // longest the join screen waits for color
+    private static final long JOIN_HOLD_LIMIT = 1_000_000_000L;
+
+    // chunks around the player that need color first, the rest shows up colored later (ChunkGate)
+    private static final int JOIN_HOLD_RADIUS = 3;
+
+    // the world is ready to show, for this long already: true = keep the join screen, light has no color yet
+    public static boolean holdJoinScreen(long waited) {
+        Minecraft client = Minecraft.getInstance();
+        if (!tintEnabled || client.level == null || client.player == null) {
+            return false;
+        }
+        int cx = client.player.chunkPosition().x(), cz = client.player.chunkPosition().z();
+        boolean colored = true;
+        for (int dx = -JOIN_HOLD_RADIUS; dx <= JOIN_HOLD_RADIUS && waited < JOIN_HOLD_LIMIT; dx++) {
+            for (int dz = -JOIN_HOLD_RADIUS; dz <= JOIN_HOLD_RADIUS; dz++) {
+                if (surrounded(cx + dx, cz + dz)) {
+                    colored &= ChunkGate.mayBuild(cx + dx, cz + dz);
+                }
+            }
+        }
+        // spectators: vanilla is ready before the first chunks are here
+        boolean hold = waited < JOIN_HOLD_LIMIT && (!colored || !surrounded(cx, cz));
+        if (!hold) {
+            LOGGER.info("Join screen waited {} ms for light color", waited / 1_000_000);
+        }
+        return hold;
+    }
+
+    // this chunk and the 8 around it are loaded, with their light
+    private static boolean surrounded(int cx, int cz) {
+        var light = Minecraft.getInstance().level.getLightEngine();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (!loadedChunks.contains(net.minecraft.world.level.ChunkPos.pack(cx + dx, cz + dz))
+                        || !light.lightOnInColumn(SectionPos.getZeroNode(cx + dx, cz + dz))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // diagnostics: time the full upload after a recolor
@@ -459,14 +509,32 @@ public final class Polychrome implements ClientModInitializer {
             lightDirty.clear();
             worker.flushLight();
         }
+        if (worker != null && workerLevel != null && worker.mayHold() && !workerLevel.getLightEngine().hasLightWork()) {
+            worker.endHold();
+        }
         if (worker != null && MeshSync.takeImportantLanded() && COLOR_WAIT) {
             // a player change was built before drawing: its light must have color this frame
             worker.waitCaughtUp(WAIT_LIMIT);
         }
+        // many lights at once take longer to color than their meshes to build
+        var landed = MeshSync.landed();
+        if (worker != null && COLOR_WAIT && worker.editsPending() && MeshSync.active()) {
+            for (int i = 0; i < landed.size(); i++) {
+                long key = landed.getLong(i);
+                if (VOLUME.showsUncolored(key, HueWorker.readLight(workerLevel, SectionPos.x(key), SectionPos.y(key), SectionPos.z(key)))) {
+                    worker.waitForEdits(EDIT_WAIT_LIMIT);
+                    break;
+                }
+            }
+        }
+        landed.clear();
         boolean enabled = tintEnabled && Minecraft.getInstance().level != null && worker != null;
         int benchmarkMode = FrameBenchmark.running() ? FrameBenchmark.mode() : 0;
         boolean timing = timeUpload;
         long uploadStart = System.nanoTime();
+        if (worker != null) {
+            ChunkGate.onFrame(worker);
+        }
         VOLUME.onFrame(camera, enabled && benchmarkMode != 1 && benchmarkMode != 2);
         if (timing) {
             timeUpload = false;

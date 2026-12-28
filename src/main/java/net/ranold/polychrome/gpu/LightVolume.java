@@ -35,9 +35,8 @@ import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL31C;
 import org.lwjgl.opengl.GL41C;
 
-// hue field on the GPU: half res (2x2x2 blocks per cell) texel buffers in a 32^3 section window
-// around the camera. buffer layout must match polychrome.glsl. GUI/items get a header with the
-// tint off. render thread only, except publish() (hue worker)
+// hue field on the GPU: half res texel buffers in a section window around the camera. layout must match polychrome.glsl.
+// GUI/items get a header with the tint off. render thread only, except publish()
 public final class LightVolume {
 
     public static final String HEADER = "CL_Header";
@@ -52,12 +51,16 @@ public final class LightVolume {
 
     // 8x8x8 cells, each 2x2x2 blocks
     public static final int CELLS_PER_SECTION = 512;
-    // shader checks the same radius
-    private static final int MAX_RADIUS = 15;
-    private static final int PAGE_COUNT = 32 * 32 * 32;
-    private static final int SLOTS = 8192;
+    // render distance + 1, in sections. x/z pages wrap at the next power of two that fits 2r+1
+    private static final int MAX_RADIUS = 63;
+    private static final int START_SLOTS = 8192;
+    // doubles up to this (128 MiB). 2^25 texels, common GPUs take 2^27 in a texel buffer
+    private static final int MAX_SLOTS = 65536;
     private static final int SLOT_BYTES = CELLS_PER_SECTION * 4;
-    private static final int HEADER_BYTES = 32;
+    private static final int HEADER_BYTES = 48;
+    private static final int TEXEL_USAGE = GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC;
+    // replaced buffers may still be read by frames in flight
+    private static final int RETIRE_FRAMES = 8;
     private static final int UPLOADS_PER_FRAME = 256;
 
     // 1 = full color, distant shader uses it too
@@ -93,13 +96,23 @@ public final class LightVolume {
     private final Long2IntMap resident = new Long2IntOpenHashMap();
     // missing or stale on the GPU
     private final LongOpenHashSet pending = new LongOpenHashSet();
-    private final int[] pages = new int[PAGE_COUNT];
-    private final long[] pageOwner = new long[PAGE_COUNT];
-    private final int[] freeSlots = new int[SLOTS];
+    // page = x & mask | (z & mask) << xzBits | (section y - minSectionY) << 2 * xzBits. 0 bits = not set up yet
+    private int xzBits, minSectionY = -4, ySections = 24;
+    private int[] pages = new int[0];
+    private long[] pageOwner = new long[0];
+    private int slotCount = START_SLOTS;
+    private int[] freeSlots = new int[START_SLOTS];
     private int freeCount;
+    // all pages, or only the rows (one x run) listed
     private boolean pagesDirty = true;
+    private boolean[] rowDirty = new boolean[0];
+    private final it.unimi.dsi.fastutil.ints.IntArrayList dirtyRows = new it.unimi.dsi.fastutil.ints.IntArrayList();
+    private final ByteBuffer rowScratch = MemoryUtil.memAlloc((1 << 7) * 4);
     private long cameraSection = Long.MIN_VALUE;
     private int radius = MAX_RADIUS;
+    private record Retired(GpuBuffer buffer, long frame) {
+    }
+    private final ArrayDeque<Retired> retired = new ArrayDeque<>();
     private boolean warnedFull;
     // after a reload recolor: upload it all next frame, no budget
     private volatile boolean uploadEverything;
@@ -188,10 +201,10 @@ public final class LightVolume {
         this.resident.clear();
         Arrays.fill(this.pages, -1);
         Arrays.fill(this.pageOwner, Long.MIN_VALUE);
-        for (int i = 0; i < SLOTS; i++) {
-            this.freeSlots[i] = SLOTS - 1 - i;
+        for (int i = 0; i < this.slotCount; i++) {
+            this.freeSlots[i] = this.slotCount - 1 - i;
         }
-        this.freeCount = SLOTS;
+        this.freeCount = this.slotCount;
         this.pagesDirty = true;
         this.cameraSection = Long.MIN_VALUE;
     }
@@ -208,8 +221,11 @@ public final class LightVolume {
         int camZ = (int) Math.floor(camera.z);
         int csx = camX >> 4, csy = camY >> 4, csz = camZ >> 4;
 
-        int wantedRadius = Math.min(MAX_RADIUS, Minecraft.getInstance().options.getEffectiveRenderDistance() + 1);
+        Minecraft minecraft = Minecraft.getInstance();
+        int wantedRadius = Math.min(MAX_RADIUS, minecraft.options.getEffectiveRenderDistance() + 1);
         this.applyIncoming();
+        this.closeRetired();
+        this.ensureLayout(device, wantedRadius, minecraft.level);
         long section = HueField.sectionKey(csx, csy, csz);
         if (section != this.cameraSection || wantedRadius != this.radius) {
             this.cameraSection = section;
@@ -217,9 +233,43 @@ public final class LightVolume {
             this.recenter(csx, csy, csz);
         }
         this.upload(encoder, csx, csy, csz);
+        this.uploadPages(encoder);
 
-        if (this.pagesDirty) {
-            ByteBuffer data = MemoryUtil.memAlloc(PAGE_COUNT * 4);
+        this.writeHeader(encoder, this.header, camera, camX, camY, camZ, enabled);
+        if (this.pageBuffer instanceof GlBuffer pages && this.cellBuffer instanceof GlBuffer cells) {
+            TexelBinds.buffers(pages.handle(), cells.handle());
+        }
+    }
+
+    // new page table when the radius outgrows the x/z wrap or the dimension's height changes. starts over and
+    // uploads everything in the next upload, no budget
+    private void ensureLayout(GpuDevice device, int radius, net.minecraft.client.multiplayer.@Nullable ClientLevel level) {
+        int bits = Math.max(5, 32 - Integer.numberOfLeadingZeros(2 * radius));
+        int min = level == null ? this.minSectionY : level.getMinSectionY();
+        int height = level == null ? this.ySections : Math.max(1, level.getSectionsCount());
+        if (bits == this.xzBits && min == this.minSectionY && height == this.ySections) {
+            return;
+        }
+        this.xzBits = bits;
+        this.minSectionY = min;
+        this.ySections = height;
+        int count = (1 << (2 * bits)) * height;
+        this.pages = new int[count];
+        this.pageOwner = new long[count];
+        this.rowDirty = new boolean[count >> bits];
+        this.dirtyRows.clear();
+        this.clearResidency();
+        if (this.pageBuffer != null) {
+            this.retire(this.pageBuffer);
+        }
+        this.pageBuffer = device.createBuffer(() -> "Polychrome pages", TEXEL_USAGE, (long) count * 4);
+        this.uploadEverything = true;
+        Polychrome.LOGGER.info("Light volume window: {} x {} x {} sections, pages {} KiB", 1 << bits, 1 << bits, height, (long) count * 4 >> 10);
+    }
+
+    private void uploadPages(CommandEncoder encoder) {
+        if (this.pagesDirty || this.dirtyRows.size() > this.rowDirty.length / 8) {
+            ByteBuffer data = MemoryUtil.memAlloc(this.pages.length * 4);
             try {
                 data.asIntBuffer().put(this.pages);
                 encoder.writeToBuffer(this.pageBuffer.slice(), data);
@@ -227,9 +277,38 @@ public final class LightVolume {
                 MemoryUtil.memFree(data);
             }
             this.pagesDirty = false;
+        } else {
+            int width = 1 << this.xzBits;
+            for (int i = 0; i < this.dirtyRows.size(); i++) {
+                int row = this.dirtyRows.getInt(i);
+                this.rowScratch.clear();
+                this.rowScratch.asIntBuffer().put(this.pages, row * width, width);
+                this.rowScratch.limit(width * 4);
+                encoder.writeToBuffer(this.pageBuffer.slice((long) row * width * 4, width * 4L), this.rowScratch);
+            }
         }
+        for (int i = 0; i < this.dirtyRows.size(); i++) {
+            this.rowDirty[this.dirtyRows.getInt(i)] = false;
+        }
+        this.dirtyRows.clear();
+    }
 
-        this.writeHeader(encoder, this.header, camera, camX, camY, camZ, enabled);
+    private void markPage(int page) {
+        int row = page >> this.xzBits;
+        if (!this.rowDirty[row]) {
+            this.rowDirty[row] = true;
+            this.dirtyRows.add(row);
+        }
+    }
+
+    private void retire(GpuBuffer buffer) {
+        this.retired.add(new Retired(buffer, this.frameCount));
+    }
+
+    private void closeRetired() {
+        while (!this.retired.isEmpty() && this.frameCount - this.retired.peekFirst().frame() > RETIRE_FRAMES) {
+            this.retired.pollFirst().buffer().close();
+        }
     }
 
     private void applyIncoming() {
@@ -404,11 +483,7 @@ public final class LightVolume {
             }
         }
         long[] order = candidates.toLongArray();
-        long[] distance = new long[order.length];
-        for (int i = 0; i < order.length; i++) {
-            distance[i] = distanceSq(order[i], csx, csy, csz);
-        }
-        sortByDistance(order, distance);
+        sortByDistance(order, csx, csy, csz);
 
         int uploads = 0;
         int budget = this.uploadEverything ? Integer.MAX_VALUE : UPLOADS_PER_FRAME;
@@ -419,7 +494,7 @@ public final class LightVolume {
             }
             int slot = this.resident.get(key);
             if (slot < 0) {
-                slot = this.allocate(key, csx, csy, csz);
+                slot = this.allocate(encoder, key, csx, csy, csz);
                 if (slot < 0) {
                     break;  // full of nearer sections, rest stay pending
                 }
@@ -434,11 +509,14 @@ public final class LightVolume {
         }
     }
 
-    // pool full: take the farthest section's slot
-    private int allocate(long key, int csx, int csy, int csz) {
-        int page = pageIndex(key);
+    // pool full: grow it, at the cap take the farthest section's slot
+    private int allocate(CommandEncoder encoder, long key, int csx, int csy, int csz) {
+        int page = this.pageIndex(key);
         if (this.pageOwner[page] != Long.MIN_VALUE && this.pageOwner[page] != key) {
             this.evict(this.pageOwner[page]);
+        }
+        if (this.freeCount == 0 && this.slotCount < MAX_SLOTS) {
+            this.grow(encoder);
         }
         if (this.freeCount == 0) {
             long farthest = Long.MIN_VALUE;
@@ -453,7 +531,7 @@ public final class LightVolume {
             if (farthestDistance <= distanceSq(key, csx, csy, csz)) {
                 if (!this.warnedFull) {
                     this.warnedFull = true;
-                    Polychrome.LOGGER.warn("Light volume full ({} sections); far light will stay white", SLOTS);
+                    Polychrome.LOGGER.warn("Light volume full ({} sections); far light will stay white", MAX_SLOTS);
                 }
                 return -1;
             }
@@ -464,8 +542,24 @@ public final class LightVolume {
         this.resident.put(key, slot);
         this.pageOwner[page] = key;
         this.pages[page] = slot;
-        this.pagesDirty = true;
+        this.markPage(page);
         return slot;
+    }
+
+    // doubles the cell buffer, copied on the GPU before any draw reads it, so nothing shows uncolored
+    private void grow(CommandEncoder encoder) {
+        int old = this.slotCount;
+        int next = Math.min(MAX_SLOTS, old * 2);
+        GpuBuffer bigger = RenderSystem.getDevice().createBuffer(() -> "Polychrome cells", TEXEL_USAGE, (long) next * SLOT_BYTES);
+        encoder.copyToBuffer(this.cellBuffer.slice(0, (long) old * SLOT_BYTES), bigger.slice(0, (long) old * SLOT_BYTES));
+        this.retire(this.cellBuffer);
+        this.cellBuffer = bigger;
+        this.freeSlots = Arrays.copyOf(this.freeSlots, next);
+        for (int slot = next - 1; slot >= old; slot--) {
+            this.freeSlots[this.freeCount++] = slot;
+        }
+        this.slotCount = next;
+        Polychrome.LOGGER.info("Light volume grown to {} slots, {} MiB", next, (long) next * SLOT_BYTES >> 20);
     }
 
     private void evict(long key) {
@@ -474,18 +568,20 @@ public final class LightVolume {
             return;
         }
         this.freeSlots[this.freeCount++] = slot;
-        int page = pageIndex(key);
+        int page = this.pageIndex(key);
         if (this.pageOwner[page] == key) {
             this.pageOwner[page] = Long.MIN_VALUE;
             this.pages[page] = -1;
-            this.pagesDirty = true;
+            this.markPage(page);
         }
     }
 
+    // render distance across, every section of the dimension's height
     private boolean inWindow(long key, int csx, int csy, int csz) {
+        int y = HueField.sectionY(key) - this.minSectionY;
         return Math.abs(HueField.sectionX(key) - csx) <= this.radius
-                && Math.abs(HueField.sectionY(key) - csy) <= MAX_RADIUS
-                && Math.abs(HueField.sectionZ(key) - csz) <= this.radius;
+                && Math.abs(HueField.sectionZ(key) - csz) <= this.radius
+                && y >= 0 && y < this.ySections;
     }
 
     private static long distanceSq(long key, int csx, int csy, int csz) {
@@ -493,22 +589,25 @@ public final class LightVolume {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    // sorts keys by distance ascending, both arrays together
-    private static void sortByDistance(long[] keys, long[] distance) {
-        Integer[] index = new Integer[keys.length];
-        for (int i = 0; i < index.length; i++) {
-            index[i] = i;
+    // nearest first. distance in the high half, index in the low: one primitive sort, no boxing
+    private static void sortByDistance(long[] keys, int csx, int csy, int csz) {
+        long[] packed = new long[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            packed[i] = distanceSq(keys[i], csx, csy, csz) << 32 | i;
         }
-        Arrays.sort(index, (a, b) -> Long.compare(distance[a], distance[b]));
+        Arrays.sort(packed);
         long[] sorted = new long[keys.length];
-        for (int i = 0; i < index.length; i++) {
-            sorted[i] = keys[index[i]];
+        for (int i = 0; i < packed.length; i++) {
+            sorted[i] = keys[(int) packed[i]];
         }
         System.arraycopy(sorted, 0, keys, 0, keys.length);
     }
 
-    private static int pageIndex(long key) {
-        return (HueField.sectionX(key) & 31) | ((HueField.sectionZ(key) & 31) << 5) | ((HueField.sectionY(key) & 31) << 10);
+    // must match cl_section in polychrome.glsl. only for sections in the window
+    private int pageIndex(long key) {
+        int mask = (1 << this.xzBits) - 1;
+        return (HueField.sectionX(key) & mask) | (HueField.sectionZ(key) & mask) << this.xzBits
+                | (HueField.sectionY(key) - this.minSectionY) << (2 * this.xzBits);
     }
 
     private void writeHeader(CommandEncoder encoder, GpuBuffer target, Vec3 camera, int camX, int camY, int camZ, boolean enabled) {
@@ -526,6 +625,13 @@ public final class LightVolume {
                 this.rawParams[3] = SATURATION;
             }
             data.putFloat((float) (camera.x - camX)).putFloat((float) (camera.y - camY)).putFloat((float) (camera.z - camZ)).putFloat(SATURATION);
+            data.putInt(this.radius).putInt(this.xzBits).putInt(this.minSectionY).putInt(this.ySections);
+            if (target == this.header) {
+                this.rawWindow[0] = this.radius;
+                this.rawWindow[1] = this.xzBits;
+                this.rawWindow[2] = this.minSectionY;
+                this.rawWindow[3] = this.ySections;
+            }
             data.flip();
             encoder.writeToBuffer(target.slice(), data);
         } finally {
@@ -538,24 +644,23 @@ public final class LightVolume {
         if (this.header != null) {
             return;
         }
-        int texel = GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST;
         int uniform = GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST;
         this.header = device.createBuffer(() -> "Polychrome header", uniform, HEADER_BYTES);
         this.disabledHeader = device.createBuffer(() -> "Polychrome header (off)", uniform, HEADER_BYTES);
-        this.pageBuffer = device.createBuffer(() -> "Polychrome pages", texel, (long) PAGE_COUNT * 4);
-        this.cellBuffer = device.createBuffer(() -> "Polychrome cells", texel, (long) SLOTS * SLOT_BYTES);
+        // page buffer: ensureLayout, same frame
+        this.cellBuffer = device.createBuffer(() -> "Polychrome cells", TEXEL_USAGE, (long) this.slotCount * SLOT_BYTES);
 
         CommandEncoder encoder = device.createCommandEncoder();
         this.writeHeader(encoder, this.disabledHeader, Vec3.ZERO, 0, 0, 0, false);
         this.writeHeader(encoder, this.header, Vec3.ZERO, 0, 0, 0, false);
         this.pagesDirty = true;
-        Polychrome.LOGGER.info("Light volume created: {} slots, {} MiB", SLOTS, (long) SLOTS * SLOT_BYTES >> 20);
+        Polychrome.LOGGER.info("Light volume created: {} slots, {} MiB", this.slotCount, (long) this.slotCount * SLOT_BYTES >> 20);
     }
 
-    // raw GL programs (nvidium): header as uniforms at locations 120 / 121, pages and cells on texture units
+    // raw GL programs (nvidium): header as uniforms at locations 120 / 121 / 122, pages and cells on texture units
     // 13 and 14. must match CL_RAW_GL in polychrome.glsl. puts the active texture unit back for GlStateManager's cache
     private int rawPages, rawCells;
-    // nvidium binds programs without our uniforms too: setting them there is a GL error
+    // nvidium binds programs without polychrome uniforms too: setting them there is a GL error
     private final Int2BooleanOpenHashMap rawHasUniforms = new Int2BooleanOpenHashMap();
     // set on nvidium shader loads (program ids get reused), cleared on the render thread
     private static volatile boolean rawProgramsChanged;
@@ -566,6 +671,7 @@ public final class LightVolume {
     // last world header written, for raw GL
     private final int[] rawCamera = new int[4];
     private final float[] rawParams = new float[4];
+    private final int[] rawWindow = new int[4];
 
     public void bindRawGl() {
         if (!(this.header instanceof GlBuffer) || !(this.pageBuffer instanceof GlBuffer pages)
@@ -586,6 +692,7 @@ public final class LightVolume {
         }
         GL41C.glProgramUniform4i(program, 120, this.rawCamera[0], this.rawCamera[1], this.rawCamera[2], this.rawCamera[3]);
         GL41C.glProgramUniform4f(program, 121, this.rawParams[0], this.rawParams[1], this.rawParams[2], this.rawParams[3]);
+        GL41C.glProgramUniform4i(program, 122, this.rawWindow[0], this.rawWindow[1], this.rawWindow[2], this.rawWindow[3]);
         int previous = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
         GL13C.glActiveTexture(GL13C.GL_TEXTURE13);
         GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, this.rawPages);
@@ -610,6 +717,16 @@ public final class LightVolume {
 
     public int residentCount() {
         return this.resident.size();
+    }
+
+    // color of this chunk taken in but not on the GPU yet
+    public boolean uploadsPending(int cx, int cz, int minSectionY, int count) {
+        for (int i = 0; i < count && !this.pending.isEmpty(); i++) {
+            if (this.pending.contains(HueField.sectionKey(cx, minSectionY + i, cz))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int pendingUploads() {
@@ -682,6 +799,32 @@ public final class LightVolume {
         return data == null ? 0 : data[HueField.coarseIndex(x, y, z)];
     }
 
+    // clearly lit blocks in this section with no color yet. two side by side: a full light block's own cell never has one
+    public boolean showsUncolored(long key, byte @Nullable [] light) {
+        if (light == null) {
+            return false;
+        }
+        int[] data = this.sections.get(key);
+        for (int i = 0; i < 4096; i += (i & 15) == 14 ? 2 : 1) {
+            if (uncolored(data, light, i) && uncolored(data, light, i + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final int CLEARLY_LIT = 4;
+
+    // index y << 8 | z << 4 | x
+    private static boolean uncolored(int @Nullable [] data, byte[] light, int i) {
+        int level = light.length == 4096 ? light[i] : light[i >> 1] >> ((i & 1) << 2) & 15;
+        if (level < CLEARLY_LIT) {
+            return false;
+        }
+        int x = i & 15, y = i >> 8, z = i >> 4 & 15;
+        return data == null || (data[HueField.coarseIndex(x, y, z)] >>> (24 + ((x & 1) | (y & 1) << 1 | (z & 1) << 2)) & 1) == 0;
+    }
+
     public boolean isResident(int x, int y, int z) {
         return this.resident.containsKey(HueField.sectionKey(x >> 4, y >> 4, z >> 4));
     }
@@ -696,6 +839,6 @@ public final class LightVolume {
             }
         }
         return "known " + this.sections.size() + ", in window " + inWindow + ", resident " + this.resident.size()
-                + ", free slots " + this.freeCount + ", pending " + this.pending.size() + ", radius " + this.radius;
+                + ", free slots " + this.freeCount + " of " + this.slotCount + ", pending " + this.pending.size() + ", radius " + this.radius;
     }
 }

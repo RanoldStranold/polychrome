@@ -28,7 +28,9 @@ uint cl_farSection(ivec3 s) {
         return 0xFFFFFFFFu;
     }
     uint e = 8u + ((uint(s.z & 511) << 9) | uint(s.x & 511)) * 4u;
-    if (cl_farAt(e + 3u) != ((uint(s.x) & 0xFFFFu) | (uint(s.z) << 16))) {
+    // first slot in the low 23 bits, above it which column of those sharing the entry
+    uint first = cl_farAt(e);
+    if ((first >> 23u) != ((uint(s.x >> 9) & 15u) | ((uint(s.z >> 9) & 15u) << 4u))) {
         return 0xFFFFFFFFu;
     }
     uint lo = cl_farAt(e + 1u);
@@ -46,7 +48,7 @@ uint cl_farSection(ivec3 s) {
         }
         rank = cl_bitCount(lo) + cl_bitCount(hi & ((1u << b) - 1u));
     }
-    return 1048584u + (cl_farAt(e) + rank) * 8u;
+    return 1048584u + ((first & 0x7FFFFFu) + rank) * 8u;
 }
 
 // white if unknown. trilinear over the 8 nearest 8x8x8 cells, whole section if none of them is lit

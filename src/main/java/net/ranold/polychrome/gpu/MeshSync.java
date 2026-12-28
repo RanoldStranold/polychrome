@@ -6,10 +6,8 @@ import net.ranold.polychrome.field.HueField;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 
-// light (engine and LambDynamicLights) is baked into the section meshes, which swap in a few frames after the change.
-// new color for a section waits for the mesh started after that section's last rebuild request, so color and light
-// change on the same frame. stamps: sodium frames (MixinSodiumRenderSectionManager) or vanilla nanos
-// (MixinSectionUpdateTracker, MixinRenderSection). render thread; other threads go through a queue
+// light is baked into section meshes, which swap in a few frames late: new color waits for the mesh started after the last
+// rebuild request. stamps: sodium frames or vanilla nanos. render thread, other threads go through a queue
 public final class MeshSync {
 
     private static final long NONE = Long.MIN_VALUE;
@@ -32,6 +30,8 @@ public final class MeshSync {
     // mesh can be drawn before the worker has the new light, so onFrame waits for it when one lands
     private static final it.unimi.dsi.fastutil.longs.LongOpenHashSet important = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
     private static boolean importantLanded;
+    // rebuilt sections swapped in since the last frame
+    private static final it.unimi.dsi.fastutil.longs.LongArrayList landed = new it.unimi.dsi.fastutil.longs.LongArrayList();
 
     static {
         requested.defaultReturnValue(NONE);
@@ -120,8 +120,7 @@ public final class MeshSync {
         requested.put(key, stamp);
     }
 
-    // sections disposed or never built (vanilla: dirty but not visible) never land. a scan per request cost
-    // 63 ms a frame on a vanilla join, so at most once per 1/20 of the stale span
+    // disposed or never built sections never land. at most once per 1/20 of the stale span, the scan is slow
     private static void dropStale() {
         if (requested.size() <= 16384 || (lastClean != NONE && lastStamp - lastClean < staleSpan / 20)) {
             return;
@@ -165,6 +164,7 @@ public final class MeshSync {
         long request = requested.get(key);
         if (request != NONE && submitted > request) {
             requested.remove(key);
+            landed.add(key);
             if (important.remove(key)) {
                 importantLanded = true;
             }
@@ -214,6 +214,7 @@ public final class MeshSync {
         offThread.clear();
         important.clear();
         importantLanded = false;
+        landed.clear();
         lastClean = NONE;
     }
 
@@ -225,6 +226,11 @@ public final class MeshSync {
             important.clear();  // never landed (removed sections); only costs a missed wait
         }
         return landed && active();
+    }
+
+    // render thread, clear after use
+    public static it.unimi.dsi.fastutil.longs.LongArrayList landed() {
+        return landed;
     }
 
     public static String cost() {

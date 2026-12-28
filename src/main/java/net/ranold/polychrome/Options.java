@@ -77,7 +77,7 @@ public final class Options {
         return out;
     }
 
-    // so players can see what there is to set. older files only had "enabled"
+    // adds the notes to a file with no blend line, so players can see what there is to set
     private static void addNotes(Path file) throws IOException {
         List<String> lines = Files.exists(file) ? new ArrayList<>(Files.readAllLines(file)) : new ArrayList<>();
         if (lines.stream().anyMatch(line -> line.contains("blend="))) {

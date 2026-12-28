@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-// pipelines that sample a lightmap (Sampler2 vanilla, u_LightTex sodium) get the volume bindings + POLYCHROME define.
+// pipelines that sample a lightmap (Sampler2 vanilla, u_LightTex sodium) get the volume bindings + polychrome define.
 // pipeline/lightmap itself has neither so it's untouched (torchlit hooks this method for that one)
 @Mixin(RenderPipeline.Builder.class)
 public abstract class MixinRenderPipelineBuilder {

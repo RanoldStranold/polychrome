@@ -4,6 +4,7 @@
     "fire": "#FFB060",
     "soul_fire": "#58D6FF",
     "copper_fire": "#8CFF7A",
+    "copper_bulb": "#FFF0D8",
     "redstone": "#FF3A2A",
     "lava": "#FF8A2E",
     "sculk": "#3FD8E8",
@@ -30,6 +31,7 @@
     "minecraft:soul_lantern": "@soul_fire",
     "minecraft:soul_campfire": "@soul_fire",
     "minecraft:soul_fire": "@soul_fire",
+    "minecraft:vault[ominous=true]": "@soul_fire",
 
     "minecraft:copper_torch": "@copper_fire",
     "minecraft:copper_wall_torch": "@copper_fire",
@@ -47,6 +49,15 @@
     "minecraft:redstone_ore": "@redstone",
     "minecraft:deepslate_redstone_ore": "@redstone",
     "minecraft:redstone_lamp": "#FF8A5A",
+
+    "minecraft:copper_bulb": "@copper_bulb",
+    "minecraft:exposed_copper_bulb": "@copper_bulb",
+    "minecraft:weathered_copper_bulb": "@copper_bulb",
+    "minecraft:oxidized_copper_bulb": "@copper_bulb",
+    "minecraft:waxed_copper_bulb": "@copper_bulb",
+    "minecraft:waxed_exposed_copper_bulb": "@copper_bulb",
+    "minecraft:waxed_weathered_copper_bulb": "@copper_bulb",
+    "minecraft:waxed_oxidized_copper_bulb": "@copper_bulb",
 
     "minecraft:lava": "@lava",
     "minecraft:lava_cauldron": "@lava",

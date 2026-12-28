@@ -8,9 +8,13 @@
   "client": [
     "MixinClientChunkCache",
     "MixinClientPacketListener",
+    "MixinFluidRenderer",
     "MixinFrontendRenderPass",
+    "MixinGlCommandEncoder",
+    "MixinGlProgram",
     "MixinGlobalSettingsUniform",
     "MixinLevelChunk",
+    "MixinLevelLoadTracker",
     "MixinRenderPipelineBuilder",
     "MixinShaderManager"
   ],

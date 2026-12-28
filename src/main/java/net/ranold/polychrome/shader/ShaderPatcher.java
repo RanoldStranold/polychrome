@@ -8,7 +8,7 @@ import java.util.regex.Pattern;
 
 // text patches on shaders as they load. each anchor line has to exist exactly once, if one is
 // missing (pack replaced the shader, renderer changed it) that shader is left alone and just has no color.
-// everything added is behind #ifdef POLYCHROME so without the define it's the original
+// everything added is behind the polychrome define, so without it it's the original
 public final class ShaderPatcher {
 
     private static final String VANILLA_INCLUDE = "#include <minecraft:sample_lightmap.glsl>";
@@ -66,6 +66,7 @@ public final class ShaderPatcher {
         patched = patched.replace(SODIUM_LIGHT, """
                 v_Color = _vert_color * texture(u_LightTex, _vert_tex_light_coord);
                 #ifdef POLYCHROME
+                    if ((_material_params & 0x80u) == 0u)  // not lava, see MixinSodiumFluidRenderer
                     v_Color = _vert_color * cl_tint(u_LightTex, _vert_tex_light_coord, texture(u_LightTex, _vert_tex_light_coord), position);
                 #endif""");
         Polychrome.LOGGER.info("Colored Sodium terrain shader");
