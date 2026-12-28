@@ -10,6 +10,7 @@
     "MixinClientPacketListener",
     "MixinFluidRenderer",
     "MixinFrontendRenderPass",
+    "MixinGlBuffer",
     "MixinGlCommandEncoder",
     "MixinGlProgram",
     "MixinGlobalSettingsUniform",

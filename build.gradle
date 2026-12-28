@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.19.3'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
     id 'maven-publish'
     id 'me.modmuss50.mod-publish-plugin' version '2.2.1'
 }
@@ -128,23 +128,23 @@ dependencies {
     testRuntimeOnly "org.junit.platform:junit-platform-launcher:1.11.4"
 
     // Dev runs only, never shipped: Sodium (always used with this mod) and Mod Menu.
-    localRuntime "maven.modrinth:sodium:mc26.3-0.9.3-beta.1-fabric"
-    localRuntime "maven.modrinth:modmenu:21.0.0"
+    localRuntime "maven.modrinth:sodium:mc26.4-0.9.4-fabric"
+    localRuntime "maven.modrinth:modmenu:22.0.0-rc.3"
     // Compat targets: Torchlit, taken straight from its own project's latest build, with the Cloth
     // Config its settings screen uses, and Just Like Rays. Comment these out to run without them.
     // Just Like Rays writes its own light format into saves: a world opened with it does not load
     // cleanly without it.
-    localRuntime fileTree(dir: "../Torchlit/build/libs", include: "torchlit-*.jar", exclude: "*-sources.jar")
-    localRuntime("maven.modrinth:cloth-config:26.3.159+fabric") { transitive = false }
+    // localRuntime fileTree(dir: "../Torchlit/build/libs", include: "torchlit-*.jar", exclude: "*-sources.jar")
+    // localRuntime("maven.modrinth:cloth-config:26.3.159+fabric") { transitive = false }
     // Off while Voxy is on: Voxy cannot read Just Like Rays' light format and draws its terrain black.
     // localRuntime "maven.modrinth:just-like-rays:0.2.0.alpha-mc26.3"
     // Voxy: LOD terrain beyond render distance, drawn with its own shaders.
     // Comment out for Vulkan runs: Voxy refuses the Vulkan backend and the game falls back to OpenGL.
-    localRuntime("maven.modrinth:voxy:0.2.20-beta") { transitive = false }
+    // localRuntime("maven.modrinth:voxy:0.2.20-beta") { transitive = false }
     // Voxygen: generates Voxy LODs itself and hands Voxy sections one by one (rawIngest).
     // Comment out for full game test runs: its workers race the game's structure cache and crash
     // world creation (ConcurrentModificationException in StructureTemplate$Palette.blocks).
-    localRuntime("maven.modrinth:voxy-worldgen:FZLopf8z") { transitive = false }
+    // localRuntime("maven.modrinth:voxy-worldgen:FZLopf8z") { transitive = false }
     // Distant Horizons 3.4.1: LOD terrain, the far color store tints it. Off while Voxy is on (one LOD mod at a time):
     // swap the Voxy lines above for this one for DH runs (DhFarGameTest skips itself without it).
     // localRuntime("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
@@ -153,40 +153,42 @@ dependencies {
     // localRuntime("maven.modrinth:nvidium:8mVK1zbk") { transitive = false }
 
     // Sodium (quality page option) and Mod Menu (fallback settings screen): compiled against, both optional.
-    compileOnly "maven.modrinth:sodium:mc26.3-0.9.3-beta.1-fabric"
-    compileOnly "maven.modrinth:modmenu:21.0.0"
+    compileOnly "maven.modrinth:sodium:mc26.4-0.9.4-fabric"
+    compileOnly "maven.modrinth:modmenu:22.0.0-rc.3"
     compileOnly("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
     gametestCompileOnly("maven.modrinth:distanthorizons:IhoXrCRh") { transitive = false }
 
     // LambDynamicLights: compiled against for dynamic light color, optional when the mod runs. Its
     // API and loader library are jars inside its jar; the compiler needs those too.
-    lambDynLights("maven.modrinth:lambdynamiclights:rylKnJ4M") { transitive = false }
-    compileOnly "maven.modrinth:lambdynamiclights:rylKnJ4M"
+    lambDynLights("maven.modrinth:lambdynamiclights:i3VUuG4o") { transitive = false }
+    compileOnly "maven.modrinth:lambdynamiclights:i3VUuG4o"
     // prometheus 1.2.5 (library of soul fire'd): optional compat, which fire an entity burns with
     compileOnly("maven.modrinth:7Z7a9JyH:YMP6hu6G") { transitive = false }
     compileOnly("maven.modrinth:dQcfqGbl:j0Nxf5LZ") { transitive = false }
+    // sodium dynamic lights 2.0.2: optional compat
+    compileOnly("maven.modrinth:sodium-dynamic-lights:goFhxpa7") { transitive = false }
     compileOnly fileTree(layout.buildDirectory.dir("lambdynlights-nested")) { builtBy lambDynLightsNested }
-    localRuntime "maven.modrinth:lambdynamiclights:rylKnJ4M"
+    localRuntime "maven.modrinth:lambdynamiclights:i3VUuG4o"
 
     // Real-world test content: Dungeons and Taverns and all its structure overhauls (lit dungeons,
     // taverns, fortresses), plus Chunky to pre-generate a test world. Modrinth version ids.
     [
-            "dungeons-and-taverns:WilF7nqU",
-            "dungeons-and-taverns-ancient-city-overhaul:HYt24jpu",
-            "dungeons-and-taverns-stronghold-overhaul:hNKbQ85c",
-            "dungeons-and-taverns-pillager-outpost-overhaul:nCmbkuPY",
-            "dungeons-and-taverns-woodland-mansion-overhaul:EPLwoEkn",
-            "dungeons-and-taverns-swamp-hut-overhaul:RPWp4sfz",
-            "dungeons-and-taverns-ocean-monument-overhaul:k9Bj5hfz",
-            "dungeons-and-taverns-jungle-temple-overhaul:pF9bn2gi",
-            "dungeons-and-taverns-desert-temple-overhaul:Pz42qz4P",
-            "dungeons-and-taverns-nether-fortress-overhaul:IxUX6U93",
-            "dungeons-and-taverns-mineshaft-overhaul:4kvqc3O1",
-            "chunky:4Eotm6ov",
+            // "dungeons-and-taverns:WilF7nqU",
+            // "dungeons-and-taverns-ancient-city-overhaul:HYt24jpu",
+            // "dungeons-and-taverns-stronghold-overhaul:hNKbQ85c",
+            // "dungeons-and-taverns-pillager-outpost-overhaul:nCmbkuPY",
+            // "dungeons-and-taverns-woodland-mansion-overhaul:EPLwoEkn",
+            // "dungeons-and-taverns-swamp-hut-overhaul:RPWp4sfz",
+            // "dungeons-and-taverns-ocean-monument-overhaul:k9Bj5hfz",
+            // "dungeons-and-taverns-jungle-temple-overhaul:pF9bn2gi",
+            // "dungeons-and-taverns-desert-temple-overhaul:Pz42qz4P",
+            // "dungeons-and-taverns-nether-fortress-overhaul:IxUX6U93",
+            // "dungeons-and-taverns-mineshaft-overhaul:4kvqc3O1",
+            "chunky:bxJB76HB",
             // Ok Zoomer, for looking at distant light in play tests.
-            "ok-zoomer:g9ICu3fu",
+            // "ok-zoomer:g9ICu3fu",
             // Screencopy: screenshots go to the clipboard too (needs Cloth Config, already above).
-            "screencopy:S3BqK7ib",
+            // "screencopy:S3BqK7ib",
     ].each { localRuntime("maven.modrinth:${it}") { transitive = false } }
 }
 
@@ -253,6 +255,7 @@ java {
 }
 
 jar {
+    archiveClassifier = minecraft_version
     from("LICENSE.txt") {
         rename { "${it}_${project.archives_base_name}"}
     }
@@ -278,7 +281,7 @@ def changelogFile = "R&D/changelog/changelog-${mod_version}.md"
 
 publishMods {
     file = tasks.named('jar', Jar).flatMap { it.archiveFile }
-    version = releaseNumber
+    version = "${releaseNumber}+${minecraft_version}"
     displayName = "POLYCHROME-${mod_version}-${minecraft_version}"
     type = releaseTag?.toLowerCase() == '-alpha' ? ALPHA : releaseTag?.toLowerCase() == '-beta' ? BETA : STABLE
     changelog = providers.fileContents(layout.projectDirectory.file(changelogFile)).asText

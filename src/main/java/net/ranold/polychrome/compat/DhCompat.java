@@ -1,13 +1,14 @@
 package net.ranold.polychrome.compat;
 
-import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.blaze3d.pipeline.GlslCompiler;
+import com.mojang.blaze3d.pipeline.ShaderSource;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
-import com.mojang.renderpearl.backend.api.SpvModule;
-import com.mojang.renderpearl.frontend.shaders.GlslCompiler;
 import net.minecraft.client.renderer.ShaderDefines;
 import net.minecraft.resources.Identifier;
 import net.ranold.polychrome.Polychrome;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -113,8 +114,10 @@ public final class DhCompat {
                 includes.clear();
             }
         };
-        try (jar; GlslCompiler compiler = new GlslCompiler(false, false); SpvModule module = compiler.compileToSpv(id.toString(), source, type, defines, jar)) {
-            return module != null;
+        try (jar; GlslCompiler compiler = new GlslCompiler()) {
+            // the caller frees it
+            MemoryUtil.memFree(compiler.compileToSpv(id.toString(), source, type, defines, jar, RenderSystem.getDevice().getDeviceInfo()));
+            return true;
         } catch (Exception | LinkageError e) {
             Polychrome.LOGGER.warn("Polychrome's Distant Horizons {} shader did not compile, distant terrain keeps white light: {}", type, e.getMessage());
             return false;

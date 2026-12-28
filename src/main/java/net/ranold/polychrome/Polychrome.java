@@ -29,6 +29,7 @@ import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.world.level.storage.LevelResource;
 import net.ranold.polychrome.color.LightColors;
 import net.ranold.polychrome.compat.DynamicLightsCompat;
+import net.ranold.polychrome.compat.SodiumDynamicLightsCompat;
 import net.ranold.polychrome.compat.SyncWarning;
 import net.ranold.polychrome.far.FarColors;
 import net.ranold.polychrome.far.FarIngest;
@@ -76,6 +77,7 @@ public final class Polychrome implements ClientModInitializer {
     // library of Soul Fire'd. the class too: other mods could use that id
     public static final boolean FIRE_TYPES = FabricLoader.getInstance().isModLoaded("prometheus")
             && Polychrome.class.getClassLoader().getResource("it/crystalnest/prometheus/api/FireManager.class") != null;
+    public static final boolean SODIUM_DYNAMIC_LIGHTS = FabricLoader.getInstance().isModLoaded("sodium_dynamic_lights");
     private static DynamicLight[] dynamicLights = new DynamicLight[0];
     private static long dynamicNanos;
 
@@ -109,9 +111,10 @@ public final class Polychrome implements ClientModInitializer {
             if (client.level != null && worker != null && workerLevel != client.level) {
                 workerFor(client.level);
             }
-            if (DYNAMIC_LIGHTS && worker != null && client.level != null) {
+            if ((DYNAMIC_LIGHTS || SODIUM_DYNAMIC_LIGHTS) && worker != null && client.level != null) {
                 long start = System.nanoTime();
-                DynamicLight[] lights = DynamicLightsCompat.gather();
+                // beside LambDynamicLights the other mod switches itself off
+                DynamicLight[] lights = DYNAMIC_LIGHTS ? DynamicLightsCompat.gather() : SodiumDynamicLightsCompat.gather();
                 if (!Arrays.equals(lights, dynamicLights)) {
                     dynamicLights = lights;
                     worker.dynamicLights(lights);

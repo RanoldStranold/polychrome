@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
 public final class ShaderPatcher {
 
     private static final String VANILLA_INCLUDE = "#include <minecraft:sample_lightmap.glsl>";
-    private static final Pattern VANILLA_CALL = Pattern.compile("sample_lightmap\\(\\s*Sampler2\\s*,\\s*UV2\\s*\\)");
+    private static final Pattern VANILLA_CALL = Pattern.compile("sample_lightmap\\(\\s*Sampler2\\s*,\\s*((?:vertexData\\.)?UV2)\\s*\\)");
     private static final Pattern DECLARES_POS = Pattern.compile("\\bvec3\\s+pos\\s*=");
 
     private static final Identifier SODIUM_TERRAIN = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
@@ -42,7 +42,7 @@ public final class ShaderPatcher {
         return source;
     }
 
-    // vanilla style sample_lightmap(Sampler2, UV2). uses the shader's camera relative pos if it has one, else Position
+    // vanilla style sample_lightmap(Sampler2, UV2), terrain has vertexData.UV2. uses the shader's camera relative pos if it has one, else Position
     private static String patchVanillaStyle(Identifier id, String source) {
         if (count(source, VANILLA_INCLUDE) != 1) {
             Polychrome.LOGGER.warn("Not coloring shader {}: lightmap include found more than once", id);
@@ -50,7 +50,7 @@ public final class ShaderPatcher {
         }
         Matcher call = VANILLA_CALL.matcher(source);
         String position = DECLARES_POS.matcher(source).find() ? "pos" : "Position";
-        String patched = call.replaceAll("cl_sample_lightmap(Sampler2, UV2, " + position + ")");
+        String patched = call.replaceAll("cl_sample_lightmap(Sampler2, $1, " + position + ")");
         patched = patched.replace(VANILLA_INCLUDE, VANILLA_INCLUDE + "\n#include <polychrome:polychrome_vanilla.glsl>");
         Polychrome.LOGGER.debug("Colored shader {} (position: {})", id, position);
         return patched;

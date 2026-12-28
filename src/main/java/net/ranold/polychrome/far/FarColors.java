@@ -8,9 +8,9 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.UniformType;
-import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import net.minecraft.world.phys.Vec3;
 import net.ranold.polychrome.Polychrome;
+import net.ranold.polychrome.gpu.GlHandle;
 import net.ranold.polychrome.gpu.LightVolume;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL11C;
@@ -280,8 +280,8 @@ public final class FarColors {
     // render thread, inside voxy's frame
     public void bind() {
         if (this.pipeline) {
-            if (this.gpu instanceof GlBuffer gl) {
-                GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING, gl.handle());
+            if (this.gpu instanceof GlHandle gl) {
+                GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING, gl.polychrome$handle());
             }
             return;
         }

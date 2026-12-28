@@ -522,7 +522,7 @@ public final class HueWorker {
                     quarters |= (long) quarters(state.getFaceOcclusionShape(side), side) << (side.ordinal() * 4);
                 }
             }
-            int filter = state.getBlock() instanceof BeaconBeamBlock glass ? HueField.filterIndex(glass.getColor().getTextureDiffuseColor()) : 0;
+            int filter = state.getBlock() instanceof BeaconBeamBlock glass ? HueField.filterIndex(glass.getColor()) : 0;
             flags = HueField.info(state.getLightDampening(), quarters, filter);
             table[id] = flags;
         }

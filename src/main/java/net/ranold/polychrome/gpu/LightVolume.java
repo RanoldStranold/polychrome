@@ -27,7 +27,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL13C;
 import org.lwjgl.opengl.GL30C;
@@ -236,8 +235,8 @@ public final class LightVolume {
         this.uploadPages(encoder);
 
         this.writeHeader(encoder, this.header, camera, camX, camY, camZ, enabled);
-        if (this.pageBuffer instanceof GlBuffer pages && this.cellBuffer instanceof GlBuffer cells) {
-            TexelBinds.buffers(pages.handle(), cells.handle());
+        if (this.pageBuffer instanceof GlHandle pages && this.cellBuffer instanceof GlHandle cells) {
+            TexelBinds.buffers(pages.polychrome$handle(), cells.polychrome$handle());
         }
     }
 
@@ -674,8 +673,8 @@ public final class LightVolume {
     private final int[] rawWindow = new int[4];
 
     public void bindRawGl() {
-        if (!(this.header instanceof GlBuffer) || !(this.pageBuffer instanceof GlBuffer pages)
-                || !(this.cellBuffer instanceof GlBuffer cells)) {
+        if (!(this.header instanceof GlHandle) || !(this.pageBuffer instanceof GlHandle pages)
+                || !(this.cellBuffer instanceof GlHandle cells)) {
             return;
         }
         if (this.rawPages == 0) {
@@ -696,10 +695,10 @@ public final class LightVolume {
         int previous = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
         GL13C.glActiveTexture(GL13C.GL_TEXTURE13);
         GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, this.rawPages);
-        GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32I, pages.handle());
+        GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32I, pages.polychrome$handle());
         GL13C.glActiveTexture(GL13C.GL_TEXTURE14);
         GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, this.rawCells);
-        GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32UI, cells.handle());
+        GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32UI, cells.polychrome$handle());
         GL13C.glActiveTexture(previous);
     }
 
