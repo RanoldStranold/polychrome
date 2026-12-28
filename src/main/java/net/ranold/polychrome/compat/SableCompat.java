@@ -27,7 +27,7 @@ import java.util.UUID;
 public final class SableCompat {
 
     private static final Map<UUID, Integer> windows = new HashMap<>();
-    // frames in a row with sub-levels around: sable's render classes (and our hooks in them) load on first use
+    // frames in a row with sub-levels around: sable's render classes (and polychrome hooks in them) load on first use
     private static int seenFrames;
 
     private SableCompat() {
@@ -139,7 +139,7 @@ public final class SableCompat {
         Polychrome.volume().beginShip(program, window == null ? -1 : window);
     }
 
-    // plot chunk (mesh sync: vanilla sections outside plots are not ours to stamp)
+    // plot chunk (mesh sync: vanilla sections outside plots are not stamped here)
     public static boolean inPlot(int chunkX, int chunkZ) {
         ClientLevel level = Minecraft.getInstance().level;
         if (level == null) {

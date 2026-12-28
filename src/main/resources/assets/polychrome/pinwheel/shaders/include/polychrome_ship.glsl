@@ -9,6 +9,7 @@ uniform vec4 CL_Params;  // xyz camera pos - block pos (mode 2), w saturation
 uniform ivec4 CL_Ship;  // min section of the sub-level's page box, w its first page
 uniform ivec4 CL_ShipSize;  // box size in sections
 uniform mat4 CL_InvViewProj;  // mode 2: screen back to camera relative
+uniform ivec4 CL_Window;  // mode 2: world window, as in polychrome.glsl
 uniform isamplerBuffer CL_Pages;
 uniform usamplerBuffer CL_Cells;
 
@@ -23,11 +24,13 @@ uint cl_ship_cell(ivec3 coarse) {
         page = CL_Ship.w + local.x + CL_ShipSize.x * (local.z + CL_ShipSize.z * local.y);
     } else {
         // main window, as cl_cell in polychrome.glsl
-        ivec3 d = abs(section - (CL_Camera.xyz >> 4));
-        if (d.x > 15 || d.y > 15 || d.z > 15) {
+        ivec2 d = abs(section.xz - (CL_Camera.xz >> 4));
+        int y = section.y - CL_Window.z;
+        if (d.x > CL_Window.x || d.y > CL_Window.x || y < 0 || y >= CL_Window.w) {
             return 0u;
         }
-        page = (section.x & 31) | ((section.z & 31) << 5) | ((section.y & 31) << 10);
+        int mask = (1 << CL_Window.y) - 1;
+        page = (section.x & mask) | ((section.z & mask) << CL_Window.y) | (y << (2 * CL_Window.y));
     }
     int slot = texelFetch(CL_Pages, page).r;
     if (slot < 0) {

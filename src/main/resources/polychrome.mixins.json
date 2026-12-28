@@ -9,6 +9,7 @@
     "MixinClientChunkCache",
     "MixinClientPacketListener",
     "MixinLevelChunk",
+    "MixinLevelLoadStatusManager",
     "MixinShaderChunkRenderer",
     "MixinSodiumShaderLoader",
     "MixinSodiumWorldRenderer"

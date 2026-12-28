@@ -59,9 +59,11 @@ public final class HueWorker {
         if (far != null) {
             this.field.trackFar();
         }
+        this.field.batchEdits();
+        this.field.trackColumns();
         this.thread = new Thread(this::run, "Polychrome hue worker");
         this.thread.setDaemon(true);
-        this.thread.setPriority(Thread.NORM_PRIORITY - 1);
+        this.thread.setPriority(Thread.NORM_PRIORITY);
         this.thread.start();
     }
 
@@ -151,6 +153,17 @@ public final class HueWorker {
         });
     }
 
+    // game thread, after flushLight and with no light work left: stronger lights around a removed one can keep every
+    // level the same, then no new light comes to end the hold
+    public void endHold() {
+        this.holdEnded = this.lastEdit;
+        this.post(this.field::endHold);
+    }
+
+    public boolean mayHold() {
+        return this.holdEnded != this.lastEdit;
+    }
+
     // player changed section, nearby work goes first
     public void focus(int sx, int sy, int sz) {
         this.post(() -> this.field.setFocus(sx, sy, sz));
@@ -163,10 +176,17 @@ public final class HueWorker {
             this.field.setBlock(x, y, z, flags);
             this.field.setSource(x, y, z, source);
         });
+        this.lastEdit = this.posted.get();
     }
 
     public void sourceChanged(int x, int y, int z, int source) {
         this.post(() -> this.field.setSource(x, y, z, source));
+    }
+
+    // the light engine sees another light here now, the block did not change
+    public void lightEdited(int x, int y, int z, int source) {
+        this.sourceChanged(x, y, z, source);
+        this.lastEdit = this.posted.get();
     }
 
     // a chunk came in: rule lights on the facing edge of its loaded neighbors may now see what they needed
@@ -246,7 +266,10 @@ public final class HueWorker {
     // debug: runs on the worker between tasks
     public <T> java.util.concurrent.CompletableFuture<T> inspect(java.util.function.Function<HueField, T> query) {
         java.util.concurrent.CompletableFuture<T> out = new java.util.concurrent.CompletableFuture<>();
-        this.post(() -> out.complete(query.apply(this.field)));
+        this.post(() -> {
+            this.field.settle();
+            out.complete(query.apply(this.field));
+        });
         return out;
     }
 
@@ -269,9 +292,61 @@ public final class HueWorker {
     private final Object caughtUpLock = new Object();
     private long waits, waitNanos, waitMax, waitTimeouts;
 
+    // chunks ChunkGate waits for (worker thread), and those done, added after their color is published
+    private final LongOpenHashSet watched = new LongOpenHashSet();
+    private final java.util.concurrent.ConcurrentLinkedQueue<Long> settled = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    // after the loads of the chunk and its neighbors, so they are in the field when this runs
+    public void watch(int cx, int cz) {
+        long key = net.minecraft.world.level.ChunkPos.asLong(cx, cz);
+        this.post(() -> this.watched.add(key));
+    }
+
+    public void unwatch(long key) {
+        this.post(() -> this.watched.remove(key));
+    }
+
+    public @Nullable Long pollSettled() {
+        return this.settled.poll();
+    }
+
+    private void settleWatched() {
+        if (this.watched.isEmpty()) {
+            return;
+        }
+        for (var it = this.watched.iterator(); it.hasNext(); ) {
+            long key = it.nextLong();
+            if (this.field.columnSettled(net.minecraft.world.level.ChunkPos.getX(key), net.minecraft.world.level.ChunkPos.getZ(key))) {
+                it.remove();
+                this.settled.add(key);
+            }
+        }
+    }
+
     // render thread: wait until everything posted so far is solved and published, at most maxNanos
     public void waitCaughtUp(long maxNanos) {
-        long target = this.posted.get();
+        this.waitFor(this.posted.get(), maxNanos);
+    }
+
+    // game thread: newest block change, and the one a wait ran out on
+    private long lastEdit, gaveUp;
+    // game thread: newest block change the light engine is done with
+    private long holdEnded;
+
+    // render thread: wait for the block changes so far. after a wait that ran out, none until that one is done:
+    // many lights that never stop moving must not cost every frame
+    public boolean editsPending() {
+        return this.caughtUp < this.lastEdit && this.caughtUp >= this.gaveUp;
+    }
+
+    public void waitForEdits(long maxNanos) {
+        this.waitFor(this.lastEdit, maxNanos);
+        if (this.caughtUp < this.lastEdit) {
+            this.gaveUp = this.lastEdit;
+        }
+    }
+
+    private void waitFor(long target, long maxNanos) {
         if (this.caughtUp >= target) {
             return;
         }
@@ -312,7 +387,7 @@ public final class HueWorker {
                 this.waits, this.waitNanos / 1e6, this.waitMax / 1e6, this.waitTimeouts);
     }
 
-    // one byte per cell 0..15, null if dark. vanilla nibbles unpacked directly, anything else
+    // two cells per byte like DataLayer, null if dark. vanilla's own bytes copied as they are, anything else
     // (JLR stores more precision) goes through DataLayer.get like the rest of the game
     public static byte @Nullable [] readLight(Level level, int sx, int sy, int sz) {
         return unpackLight(level.getLightEngine().getLayerListener(LightLayer.BLOCK).getDataLayerData(SectionPos.of(sx, sy, sz)));
@@ -322,21 +397,21 @@ public final class HueWorker {
         if (layer == null || layer.isEmpty()) {
             return null;
         }
-        byte[] out = new byte[4096];
-        boolean any = false;
         if (layer.getClass() == DataLayer.class) {
             byte[] raw = layer.getData();
-            for (int i = 0; i < 4096; i++) {
-                int value = (raw[i >> 1] >> ((i & 1) << 2)) & 15;
-                out[i] = (byte) value;
-                any |= value != 0;
+            for (byte two : raw) {
+                if (two != 0) {
+                    return raw.clone();
+                }
             }
-        } else {
-            for (int i = 0; i < 4096; i++) {
-                int value = Math.clamp(layer.get(i & 15, i >> 8, (i >> 4) & 15), 0, 15);
-                out[i] = (byte) value;
-                any |= value != 0;
-            }
+            return null;
+        }
+        byte[] out = new byte[2048];
+        boolean any = false;
+        for (int i = 0; i < 4096; i++) {
+            int value = Math.clamp(layer.get(i & 15, i >> 8, (i >> 4) & 15), 0, 15);
+            out[i >> 1] |= (byte) (value << ((i & 1) << 2));
+            any |= value != 0;
         }
         return any ? out : null;
     }
@@ -500,16 +575,54 @@ public final class HueWorker {
         return sources(palette, null);
     }
 
+    // one color lookup per palette entry instead of per block. false = not readable this way, nothing added
+    private static boolean addSources(PalettedContainer<BlockState> container, Int2IntMap sources) {
+        if (DATA == null) {
+            return false;
+        }
+        try {
+            Object data = (Object) DATA.invokeExact(container);
+            BitStorage storage = (BitStorage) STORAGE.invokeExact(data);
+            @SuppressWarnings("unchecked")
+            Palette<BlockState> palette = (Palette<BlockState>) (Palette<?>) PALETTE.invokeExact(data);
+            if (storage.getSize() != 4096 || palette.getSize() > 256) {
+                return false;
+            }
+            int[] byEntry = new int[palette.getSize()];
+            boolean any = false;
+            for (int p = 0; p < byEntry.length; p++) {
+                byEntry[p] = LightColors.sourceOf(palette.valueFor(p));
+                any |= byEntry[p] != 0;
+            }
+            if (any) {
+                int[] ids = new int[4096];
+                storage.unpack(ids);
+                for (int i = 0; i < 4096; i++) {
+                    int source = byEntry[ids[i]];
+                    if (source != 0) {
+                        sources.put(i, source);
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable e) {
+            sources.clear();
+            return false;
+        }
+    }
+
     // rules: ruleSources() for the same section, wins over the plain color
     public static Int2IntMap sources(@Nullable PalettedContainer<BlockState> palette, @Nullable Int2IntMap rules) {
         Int2IntMap sources = new Int2IntOpenHashMap();
         if (palette == null) {
             return sources;
         }
-        for (int i = 0; i < 4096; i++) {
-            int source = LightColors.sourceOf(palette.get(i & 15, i >> 8, (i >> 4) & 15));
-            if (source != 0) {
-                sources.put(i, source);
+        if (!addSources(palette, sources)) {
+            for (int i = 0; i < 4096; i++) {
+                int source = LightColors.sourceOf(palette.get(i & 15, i >> 8, (i >> 4) & 15));
+                if (source != 0) {
+                    sources.put(i, source);
+                }
             }
         }
         if (rules != null) {
@@ -566,6 +679,8 @@ public final class HueWorker {
         }
     }
 
+    private static final long TASK_NANOS = 50_000_000L;
+
     private void run() {
         int[] packed = new int[512];
         int[] farCells = new int[8];
@@ -605,11 +720,16 @@ public final class HueWorker {
                     this.busySince = workStart;
                     this.recomputesAtStart = this.field.recomputes();
                 }
+                // the rest waits for the next round: changes that keep coming must not stop publishing
                 while (task != null) {
                     task.run();
                     this.busyTasks++;
+                    if (System.nanoTime() - workStart > TASK_NANOS) {
+                        break;
+                    }
                     task = this.tasks.poll();
                 }
+                boolean drained = task == null;
                 long processStart = System.nanoTime();
                 this.field.process(SECTION_BUDGET);
                 this.passes = this.field.recomputes();
@@ -624,9 +744,10 @@ public final class HueWorker {
                 });
                 // dynamic light never touches distant color
                 this.field.drainRepack(key -> this.output.section(key, this.field.pack(key, packed) ? packed.clone() : null, true));
+                this.settleWatched();
                 // far chunk loads may keep it busy for seconds: what a player change needs is done once nothing
                 // near is left
-                if (!this.field.hasWorkNear(2)) {
+                if (drained && !this.field.hasWorkNear(2)) {
                     this.markCaughtUp(seen);
                 }
                 if (this.far != null) {

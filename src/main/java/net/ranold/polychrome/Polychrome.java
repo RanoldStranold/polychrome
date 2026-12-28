@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -15,12 +16,14 @@ import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.server.packs.resources.PreparableReloadListener;
 import net.minecraft.world.level.storage.LevelResource;
 import net.ranold.polychrome.far.FarColors;
+import net.ranold.polychrome.far.FarIngest;
 import java.nio.file.Path;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
@@ -31,12 +34,17 @@ import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.GameShuttingDownEvent;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.ranold.polychrome.color.LightColors;
+import net.ranold.polychrome.compat.BlockLights;
 import net.ranold.polychrome.compat.DynamicLightsCompat;
+import net.ranold.polychrome.compat.SodiumDynamicLightsCompat;
+import net.ranold.polychrome.compat.VirtualLights;
 import net.ranold.polychrome.compat.SyncWarning;
 import net.ranold.polychrome.field.DynamicLight;
 import net.ranold.polychrome.field.HueWorker;
+import net.ranold.polychrome.gpu.ChunkGate;
 import net.ranold.polychrome.gpu.LightVolume;
 import net.ranold.polychrome.gpu.MeshSync;
 import org.jetbrains.annotations.Nullable;
@@ -58,11 +66,13 @@ public final class Polychrome {
     public static final Logger LOGGER = LoggerFactory.getLogger("Polychrome");
 
     // sable sub-levels: page windows and their shaders only when sable is there
-    private static final boolean SABLE = net.neoforged.fml.ModList.get().isLoaded("sable");
+    public static final boolean SABLE = net.neoforged.fml.ModList.get().isLoaded("sable");
     private static final LightVolume VOLUME = new LightVolume(SABLE ? 16 : 0);
     // distant horizons LODs: colors of every section seen, saved with the world
     private static final boolean DISTANT_HORIZONS = ModList.get().isLoaded("distanthorizons");
     private static final @Nullable FarColors FAR = DISTANT_HORIZONS ? new FarColors() : null;
+    // chunks distant horizons builds terrain from that the game never loads
+    private static volatile @Nullable FarIngest farIngest;
     private static boolean warnedShips;
     private static volatile @Nullable HueWorker worker;
     private static @Nullable ClientLevel workerLevel;
@@ -73,6 +83,15 @@ public final class Polychrome {
     private static final LongSet lightDirty = new LongOpenHashSet();
     private static long focus = Long.MIN_VALUE;
     public static final boolean DYNAMIC_LIGHTS = ModList.get().isLoaded("lambdynlights");
+    // library of Soul Fire'd. the class too: other mods could use that id
+    public static final boolean FIRE_TYPES = ModList.get().isLoaded("prometheus")
+            && Polychrome.class.getClassLoader().getResource("it/crystalnest/prometheus/api/FireManager.class") != null;
+    // 1.0.x and 2.0.x have different ids
+    public static final boolean SODIUM_DYNAMIC_LIGHTS = ModList.get().isLoaded("sodiumdynamiclights") || ModList.get().isLoaded("sodium_dynamic_lights");
+    // puts every dynamic light into the light engine too
+    private static final boolean VIRTUAL_LIGHTS = DYNAMIC_LIGHTS && ModList.get().isLoaded("sabledynlights");
+    // these mods light a contraption's lamps as soon as it joins, between two ticks
+    private static final boolean CONTRAPTION_LIGHTS = VIRTUAL_LIGHTS || SODIUM_DYNAMIC_LIGHTS && ModList.get().isLoaded("createdynlight");
     private static DynamicLight[] dynamicLights = new DynamicLight[0];
     private static long dynamicNanos;
 
@@ -117,6 +136,14 @@ public final class Polychrome {
                 chunkUnloaded(level, chunk);
             }
         });
+        if (CONTRAPTION_LIGHTS) {
+            // after the light mod's own listener
+            NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, EntityJoinLevelEvent.class, event -> {
+                if (event.getLevel() instanceof ClientLevel level && BlockLights.isContraption(event.getEntity())) {
+                    contraptionJoined(level);
+                }
+            });
+        }
         // run now if already on render thread, queued tasks dont always run before the next world
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, event -> {
             Minecraft client = Minecraft.getInstance();
@@ -138,14 +165,8 @@ public final class Polychrome {
         if (client.level != null && worker != null && workerLevel != client.level) {
             workerFor(client.level);
         }
-        if (DYNAMIC_LIGHTS && worker != null && client.level != null) {
-            long start = System.nanoTime();
-            DynamicLight[] lights = DynamicLightsCompat.gather();
-            if (!Arrays.equals(lights, dynamicLights)) {
-                dynamicLights = lights;
-                worker.dynamicLights(lights);
-            }
-            dynamicNanos += System.nanoTime() - start;
+        if ((DYNAMIC_LIGHTS || SODIUM_DYNAMIC_LIGHTS) && worker != null && client.level != null) {
+            updateDynamicLights(client.level);
         }
         while (toggle != null && toggle.consumeClick()) {
             Settings.setEnabled(!tintEnabled);
@@ -154,10 +175,50 @@ public final class Polychrome {
             }
         }
         while (benchmark != null && benchmark.consumeClick()) {
-            if (!FrameBenchmark.running() && client.level != null) {
+            if (Screen.hasAltDown() && !FrameBenchmark.running() && client.level != null) {
                 FrameBenchmark.start();
             }
         }
+    }
+
+    private static void updateDynamicLights(ClientLevel level) {
+        long start = System.nanoTime();
+        DynamicLight[] lights = gatherDynamicLights();
+        if (!Arrays.equals(lights, dynamicLights)) {
+            dynamicLights = lights;
+            worker.dynamicLights(lights);
+        }
+        if (VIRTUAL_LIGHTS) {
+            VirtualLights.update(level, worker, lights);
+        }
+        dynamicNanos += System.nanoTime() - start;
+    }
+
+    private static void contraptionJoined(ClientLevel level) {
+        if (worker == null || workerLevel != level) {
+            return;
+        }
+        if (SODIUM_DYNAMIC_LIGHTS) {
+            updateDynamicLights(level);
+        } else {
+            // LambDynamicLights itself shows a change of its list only from the end of the level tick on
+            VirtualLights.update(level, worker, gatherDynamicLights());
+        }
+    }
+
+    private static DynamicLight[] gatherDynamicLights() {
+        if (!SODIUM_DYNAMIC_LIGHTS) {
+            return DynamicLightsCompat.gather();
+        }
+        DynamicLight[] sodium = SodiumDynamicLightsCompat.gather();
+        DynamicLight[] lamb = DYNAMIC_LIGHTS ? DynamicLightsCompat.gather() : sodium;
+        if (!DYNAMIC_LIGHTS || lamb.length == 0) {
+            return sodium;
+        }
+        // 1.0.x keeps working beside LambDynamicLights
+        DynamicLight[] both = Arrays.copyOf(lamb, lamb.length + sodium.length);
+        System.arraycopy(sodium, 0, both, lamb.length, sodium.length);
+        return both;
     }
 
     // not saved, see Settings.setEnabled for that
@@ -193,6 +254,10 @@ public final class Polychrome {
         return FAR;
     }
 
+    public static @Nullable FarIngest farIngest() {
+        return farIngest;
+    }
+
     public static @Nullable HueWorker worker() {
         return worker;
     }
@@ -222,6 +287,9 @@ public final class Polychrome {
         HueWorker hue = workerFor(level);
         loadedChunks.add(chunk.getPos().toLong());
         hue.chunkLoaded(level, chunk);
+        if (VIRTUAL_LIGHTS) {
+            VirtualLights.chunkLoaded(level, hue, chunk.getPos().x, chunk.getPos().z);
+        }
     }
 
     // from the light engine callback, copied once per frame
@@ -236,6 +304,7 @@ public final class Polychrome {
             return;
         }
         loadedChunks.remove(chunk.getPos().toLong());
+        ChunkGate.unloaded(chunk.getPos().toLong());
         worker.chunkUnloaded(chunk.getPos().x, chunk.getPos().z, chunk.getMinSection(), chunk.getSectionsCount());
     }
 
@@ -260,9 +329,11 @@ public final class Polychrome {
         }
     }
 
-    private static int sourceAt(ClientLevel level, BlockPos pos, BlockState state) {
-        return LightColors.sourceAt(state, side -> HueWorker.loadedState(level, pos.getX() + side.getStepX(),
+    // what the light engine sees shining there: the block, or a brighter light a mod put on top of it
+    public static int sourceAt(ClientLevel level, BlockPos pos, BlockState state) {
+        int block = LightColors.sourceAt(state, side -> HueWorker.loadedState(level, pos.getX() + side.getStepX(),
                 pos.getY() + side.getStepY(), pos.getZ() + side.getStepZ()));
+        return VIRTUAL_LIGHTS ? VirtualLights.over(pos, state, block) : block;
     }
 
     private static HueWorker workerFor(ClientLevel level) {
@@ -279,6 +350,7 @@ public final class Polychrome {
             SyncWarning.worldJoined();
             if (FAR != null) {
                 FAR.open(farFile(level), level.getMinSection());
+                farIngest = new FarIngest(FAR);
             }
             LOGGER.info("[lifecycle] new hue worker for level {}", System.identityHashCode(level));
         }
@@ -295,10 +367,19 @@ public final class Polychrome {
         worker = null;
         workerLevel = null;
         loadedChunks.clear();
+        ChunkGate.reset();
         lightDirty.clear();
         focus = Long.MIN_VALUE;
         dynamicLights = new DynamicLight[0];
+        if (VIRTUAL_LIGHTS) {
+            VirtualLights.reset();
+        }
         VOLUME.reset();
+        FarIngest ingest = farIngest;
+        farIngest = null;
+        if (ingest != null) {
+            ingest.shutdown();
+        }
         if (FAR != null) {
             FAR.close();
         }
@@ -430,11 +511,55 @@ public final class Polychrome {
     }
 
     private static final long WAIT_LIMIT = 8_000_000L;
+    private static final long EDIT_WAIT_LIMIT = 32_000_000L;
     // measuring: -Dpolychrome.noColorWait=true turns the wait off
     private static final boolean COLOR_WAIT = !Boolean.getBoolean("polychrome.noColorWait");
 
     public static String flushWaits() {
         return worker == null ? "no worker" : worker.waitStats();
+    }
+
+    // longest the join screen waits for color
+    private static final long JOIN_HOLD_LIMIT = 1_000_000_000L;
+
+    // chunks around the player that need color first, the rest shows up colored later (ChunkGate)
+    private static final int JOIN_HOLD_RADIUS = 3;
+
+    // the world is ready to show, for this long already: true = keep the join screen, light has no color yet
+    public static boolean holdJoinScreen(long waited) {
+        Minecraft client = Minecraft.getInstance();
+        if (!tintEnabled || client.level == null || client.player == null) {
+            return false;
+        }
+        int cx = client.player.chunkPosition().x, cz = client.player.chunkPosition().z;
+        boolean colored = true;
+        for (int dx = -JOIN_HOLD_RADIUS; dx <= JOIN_HOLD_RADIUS && waited < JOIN_HOLD_LIMIT; dx++) {
+            for (int dz = -JOIN_HOLD_RADIUS; dz <= JOIN_HOLD_RADIUS; dz++) {
+                if (surrounded(cx + dx, cz + dz)) {
+                    colored &= ChunkGate.mayBuild(cx + dx, cz + dz);
+                }
+            }
+        }
+        // spectators: vanilla is ready before the first chunks are here
+        boolean hold = waited < JOIN_HOLD_LIMIT && (!colored || !surrounded(cx, cz));
+        if (!hold) {
+            LOGGER.info("Join screen waited {} ms for light color", waited / 1_000_000);
+        }
+        return hold;
+    }
+
+    // this chunk and the 8 around it are loaded, with their light
+    private static boolean surrounded(int cx, int cz) {
+        var light = Minecraft.getInstance().level.getLightEngine();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (!loadedChunks.contains(net.minecraft.world.level.ChunkPos.asLong(cx + dx, cz + dz))
+                        || !light.lightOnInSection(SectionPos.of(cx + dx, 0, cz + dz))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // diagnostics: time the full upload after a recolor
@@ -468,14 +593,32 @@ public final class Polychrome {
             lightDirty.clear();
             worker.flushLight();
         }
+        if (worker != null && workerLevel != null && worker.mayHold() && !workerLevel.getLightEngine().hasLightWork()) {
+            worker.endHold();
+        }
         if (worker != null && (MeshSync.takeImportantLanded() && COLOR_WAIT || singleBlockWait)) {
             // a player change was built before drawing: its light must have color this frame
             worker.waitCaughtUp(WAIT_LIMIT);
         }
+        // many lights at once take longer to color than their meshes to build
+        var landed = MeshSync.landed();
+        if (worker != null && COLOR_WAIT && worker.editsPending() && MeshSync.active()) {
+            for (int i = 0; i < landed.size(); i++) {
+                long key = landed.getLong(i);
+                if (VOLUME.showsUncolored(key, HueWorker.readLight(workerLevel, SectionPos.x(key), SectionPos.y(key), SectionPos.z(key)))) {
+                    worker.waitForEdits(EDIT_WAIT_LIMIT);
+                    break;
+                }
+            }
+        }
+        landed.clear();
         boolean enabled = tintEnabled && Minecraft.getInstance().level != null && worker != null;
         int benchmarkMode = FrameBenchmark.running() ? FrameBenchmark.mode() : 0;
         boolean timing = timeUpload;
         long uploadStart = System.nanoTime();
+        if (worker != null) {
+            ChunkGate.onFrame(worker);
+        }
         if (SABLE) {
             if (!warnedShips && !MeshSync.shipReady() && MeshSync.active() && net.ranold.polychrome.compat.SableCompat.subLevelsShown()) {
                 warnedShips = true;

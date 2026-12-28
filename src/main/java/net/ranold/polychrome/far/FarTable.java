@@ -10,15 +10,9 @@ import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.BitSet;
 
-// coarse color for LODs: 8 Rgb9e5 per section (8x8x8 blocks each, see HueField.packFar).
-// store = every section ever colored, kept after unload and saved.
-// gpu side = sections within RADIUS columns of the camera, laid out exactly like far_colors.glsl reads it:
-//   header: [0] lowest section y, [1] saturation bits, [2] enabled, rest 0 (written by FarColors)
-//   directory: ring of RING x RING columns (x & RING-1, z & RING-1), 4 ints each: first slot, lit mask low 32
-//     heights, high 32 heights, tag (x & 0xFFFF | z << 16, so a stale column never answers for another)
-//   data: 8 ints per slot. a column's lit sections sit in one block, lowest y first, so a section's slot is
-//     first slot + lit heights below it. blocks have power-of-two room, grow / shrink by moving.
-// data area grows by doubling up to MAX_SLOTS. render thread owns it, not thread safe
+// coarse color for LODs: 8 Rgb9e5 per section (see HueField.packFar). store = every section ever colored, saved.
+// gpu side = sections within RADIUS columns, layout must match far_colors.glsl: header, directory (4 ints a column),
+// data (8 ints a slot, lowest y first). render thread only
 public final class FarTable {
 
     public static final int CELLS = 8;
@@ -35,12 +29,16 @@ public final class FarTable {
     private static final int START_SLOTS = 1 << 16;
     public static final int MAX_SLOTS = 1 << 23;
     private static final int MAX_BLOCK = HEIGHTS;
+    // no section has this key: x is far outside any world
+    public static final long NO_KEY = Long.MIN_VALUE;
 
     private final int lowY;
 
     // store
     private final Long2IntOpenHashMap storeSlot = new Long2IntOpenHashMap();
     private int[] storeData = new int[1024 * CELLS];
+    // section in each store slot, NO_KEY = free
+    private long[] storeKey = new long[1024];
     private final IntArrayList storeFree = new IntArrayList();
     private int storeTop;
 
@@ -85,6 +83,7 @@ public final class FarTable {
         if (slot < 0) {
             slot = this.allocateStore();
             this.storeSlot.put(key, slot);
+            this.storeKey[slot] = key;
         }
         System.arraycopy(cells, 0, this.storeData, slot * CELLS, CELLS);
         if (this.inWindow(key)) {
@@ -108,6 +107,7 @@ public final class FarTable {
             return;
         }
         this.removeResident(key);
+        this.storeKey[slot] = NO_KEY;
         this.storeFree.add(slot);
     }
 
@@ -117,6 +117,16 @@ public final class FarTable {
 
     public int residentCount() {
         return this.residentCount;
+    }
+
+    // store slots in use or free, for copying the store a slice at a time
+    public int storeSlots() {
+        return this.storeTop;
+    }
+
+    public void copyStore(int from, int to, long[] keys, int[] cells) {
+        System.arraycopy(this.storeKey, from, keys, from, to - from);
+        System.arraycopy(this.storeData, from * CELLS, cells, from * CELLS, (to - from) * CELLS);
     }
 
     // for saving
@@ -141,6 +151,7 @@ public final class FarTable {
         }
         if ((this.storeTop + 1) * CELLS > this.storeData.length) {
             this.storeData = Arrays.copyOf(this.storeData, this.storeData.length * 2);
+            this.storeKey = Arrays.copyOf(this.storeKey, this.storeKey.length * 2);
         }
         return this.storeTop++;
     }
@@ -429,7 +440,8 @@ public final class FarTable {
             if (mask == 0) {
                 out.put(0).put(0).put(0).put(0);
             } else {
-                out.put(this.colBase[c]).put((int) mask).put((int) (mask >>> 32)).put(this.colTag[c]);
+                int tag = this.colTag[c];
+                out.put(this.colBase[c] | (tag >>> 9 & 15) << 23 | (tag >>> 25 & 15) << 27).put((int) mask).put((int) (mask >>> 32)).put(0);
             }
         }
     }

@@ -29,10 +29,13 @@ public final class FarColors {
     private static final long APPLY_NANOS_PER_FRAME = 1_000_000L;
     private static final int RECENTER_PER_FRAME = 16_384;
     private static final long SAVE_INTERVAL_NANOS = 300_000_000_000L;
+    // store slots copied per frame while saving, 40 bytes each
+    private static final int SAVE_PER_FRAME = 8_192;
     // dirty entries closer than this get uploaded as one range
     private static final int RUN_GAP = 16;
 
-    private record Update(int generation, long key, int @Nullable [] cells, boolean fromDisk) {
+    // ifAbsent: only where nothing is stored yet (from the save, or known in part)
+    private record Update(int generation, long key, int @Nullable [] cells, boolean ifAbsent, boolean fromDisk) {
     }
 
     private final ConcurrentLinkedQueue<Update> incoming = new ConcurrentLinkedQueue<>();
@@ -45,9 +48,20 @@ public final class FarColors {
 
     private FarTable table = new FarTable(0);
     private volatile int generation;
+    // generation whose file is read, its sections all queued
+    private volatile int readGeneration = -1;
     private @Nullable Path file;
     private boolean changedSinceSave;
     private long lastSave = System.nanoTime();
+    // save being collected, see onFrame
+    private long @Nullable [] saveKeys;
+    private int @Nullable [] saveCells;
+    private int savePos;
+
+    private record SaveRoom(long[] keys, int[] cells) {
+    }
+
+    private java.util.concurrent.@Nullable CompletableFuture<SaveRoom> saveRoom;
 
     // diagnostics
     private long frameNanos, maxFrameNanos, frames;
@@ -62,7 +76,12 @@ public final class FarColors {
 
     // from the hue worker, null = light went out
     public void publish(long key, int @Nullable [] cells) {
-        this.incoming.add(new Update(this.generation, key, cells, false));
+        this.incoming.add(new Update(this.generation, key, cells, false, false));
+    }
+
+    // color of a section at the edge of what was generated: better than white, never over a complete one
+    public void publishPartial(long key, int[] cells) {
+        this.incoming.add(new Update(this.generation, key, cells, true, false));
     }
 
     // starts empty, loads the save in the background
@@ -79,7 +98,7 @@ public final class FarColors {
         this.io.execute(() -> {
             try {
                 long start = System.nanoTime();
-                int count = FarFile.load(file, (key, cells) -> this.incoming.add(new Update(generation, key, cells, true)));
+                int count = FarFile.load(file, (key, cells) -> this.incoming.add(new Update(generation, key, cells, true, true)));
                 if (count > 0) {
                     Polychrome.LOGGER.info("Loaded distant light color for {} sections in {} ms from {}", count,
                             (System.nanoTime() - start) / 1_000_000, file);
@@ -87,13 +106,16 @@ public final class FarColors {
             } catch (Exception e) {
                 Polychrome.LOGGER.warn("Could not load distant light color from {}", file, e);
             }
+            this.readGeneration = generation;
         });
     }
 
     // saves on this thread so it isnt lost on exit, then forgets everything
     public void close() {
+        // read first, then apply: the other way round could miss the last sections
+        boolean read = this.readGeneration == this.generation;
         this.applyIncoming(Long.MAX_VALUE);
-        if (this.file != null && this.changedSinceSave) {
+        if (this.file != null && read && (this.changedSinceSave || this.saveKeys != null)) {
             this.save(this.file, this.table.snapshotKeys());
         }
         this.generation++;
@@ -104,6 +126,9 @@ public final class FarColors {
         this.table = new FarTable(this.table.lowY());
         this.table.dirtyDir().or(stale);
         this.file = null;
+        this.saveKeys = null;
+        this.saveCells = null;
+        this.saveRoom = null;
         this.changedSinceSave = false;
         this.headerWritten = false;
     }
@@ -137,13 +162,47 @@ public final class FarColors {
         }
         long uploadEnd = System.nanoTime();
 
-        if (this.file != null && this.changedSinceSave && System.nanoTime() - this.lastSave > SAVE_INTERVAL_NANOS) {
+        // not while the file on disk is still going into the table: that save would replace it with a part of it
+        if (this.saveRoom == null && !(this.readGeneration == this.generation && this.incoming.isEmpty())) {
+            // later
+        } else if (this.file != null && this.changedSinceSave && System.nanoTime() - this.lastSave > SAVE_INTERVAL_NANOS) {
+            if (this.saveRoom == null) {
+                // tens of MiB to clear, not on this thread
+                int slots = this.table.storeSlots();
+                this.saveRoom = java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> new SaveRoom(new long[slots], new int[slots * FarTable.CELLS]), this.io);
+            } else if (this.saveKeys == null && this.saveRoom.isDone()) {
+                SaveRoom room = this.saveRoom.join();
+                this.saveKeys = room.keys();
+                this.saveCells = room.cells();
+                this.savePos = 0;
+                // sections added while the room was made wait for the next save
+                this.changedSinceSave = this.table.storeSlots() > this.saveKeys.length;
+            }
+        }
+        if (this.saveKeys != null) {
+            // a slice per frame, all at once stalls. a section that moves slot meanwhile can be missed or in twice, the next save fixes it
+            int to = Math.min(this.saveKeys.length, this.savePos + SAVE_PER_FRAME);
+            this.table.copyStore(this.savePos, to, this.saveKeys, this.saveCells);
+            this.savePos = to;
+        }
+        if (this.saveKeys != null && this.savePos == this.saveKeys.length) {
             Path file = this.file;
-            long[] keys = this.table.snapshotKeys();
-            int[] cells = this.table.snapshotCells(keys);
-            this.changedSinceSave = false;
+            long[] slotKeys = this.saveKeys;
+            int[] cells = this.saveCells;
+            this.saveKeys = null;
+            this.saveCells = null;
+            this.saveRoom = null;
             this.lastSave = System.nanoTime();
             this.io.execute(() -> {
+                int count = 0;
+                for (int slot = 0; slot < slotKeys.length; slot++) {
+                    if (slotKeys[slot] != FarTable.NO_KEY) {
+                        slotKeys[count] = slotKeys[slot];
+                        System.arraycopy(cells, slot * FarTable.CELLS, cells, count++ * FarTable.CELLS, FarTable.CELLS);
+                    }
+                }
+                long[] keys = java.util.Arrays.copyOf(slotKeys, count);
                 synchronized (this.saveLock) {
                     try {
                         FarFile.save(file, keys, cells);
@@ -178,8 +237,9 @@ public final class FarColors {
             if (update.cells() == null) {
                 this.table.remove(update.key());
                 this.changedSinceSave = true;
-            } else if (update.fromDisk()) {
+            } else if (update.ifAbsent()) {
                 this.table.putIfAbsent(update.key(), update.cells());
+                this.changedSinceSave |= !update.fromDisk();
             } else {
                 this.table.put(update.key(), update.cells());
                 this.changedSinceSave = true;

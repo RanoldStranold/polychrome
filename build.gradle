@@ -81,6 +81,7 @@ neoForge {
         gameTest {
             client()
             gameDirectory = project.file('build/run/gameTest')
+            programArguments.addAll '--width', '2560', '--height', '1440'
             sourceSet = sourceSets.gametest
             loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
             systemProperty 'polychrome.gametest', 'true'
@@ -89,6 +90,7 @@ neoForge {
         sableTest {
             client()
             gameDirectory = project.file('build/run/sableTest')
+            programArguments.addAll '--width', '2560', '--height', '1440'
             sourceSet = sourceSets.gametest
             loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
             systemProperty 'polychrome.gametest', 'true'
@@ -98,6 +100,7 @@ neoForge {
         dhTest {
             client()
             gameDirectory = project.file('build/run/dhTest')
+            programArguments.addAll '--width', '2560', '--height', '1440'
             sourceSet = sourceSets.gametest
             loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest]
             systemProperty 'polychrome.gametest', 'true'
@@ -107,6 +110,7 @@ neoForge {
         packTest {
             client()
             gameDirectory = project.file('build/run/packTest')
+            programArguments.addAll '--width', '2560', '--height', '1440'
             sourceSet = sourceSets.packtest
             loadedMods = [mods."${mod_id}", mods.polychrome_testblocks, mods.polychrome_gametest, mods.polychrome_packtest]
             systemProperty 'polychrome.gametest', 'true'
@@ -162,10 +166,17 @@ dependencies {
     sableMods "maven.modrinth:veil:MI5M3dWo"
     // create 6.0.10 (ponder, flywheel, registrate inside), create aeronautics 1.3.3 (needs create and sable)
     playMods "maven.modrinth:create:UjX6dr61"
+    // ok zoomer: looking at distant light
+    playMods "maven.modrinth:ok-zoomer:byiGSVuQ"
     playMods "maven.modrinth:create-aeronautics:demX2roU"
     // distant horizons 3.4.1: optional compat, compiled against its jar (api inside)
     compileOnly "maven.modrinth:distanthorizons:BoqqUsRP"
     dhMods "maven.modrinth:distanthorizons:BoqqUsRP"
+    // sodium dynamic lights 2.0.2: optional compat, only what 1.0.x has too is called
+    compileOnly "maven.modrinth:sodium-dynamic-lights:4cI3bWuZ"
+    // prometheus 1.2.5 (library of soul fire'd): optional compat, which fire an entity burns with
+    compileOnly("maven.modrinth:7Z7a9JyH:zedA2rPJ") { transitive = false }
+    compileOnly("maven.modrinth:dQcfqGbl:c10AZba0") { transitive = false }
 
     devMods "maven.modrinth:sodium:npJ9iftz"
     devMods "maven.modrinth:lambdynamiclights:bOIG2u1l"
@@ -208,6 +219,10 @@ tasks.matching { it.name == 'runClient' }.configureEach { dependsOn 'syncDevMods
             new File(dir, 'screenshots').deleteDir()
             // fresh worlds each run, like fabric's test runs
             new File(dir, 'saves').deleteDir()
+            // the loader's own early window opens in front and takes the keyboard
+            def fml = new File(dir, 'config/fml.toml')
+            fml.parentFile.mkdirs()
+            fml.text = fml.exists() ? fml.text.replace('earlyWindowControl = true', 'earlyWindowControl = false') : 'earlyWindowControl = false\n'
             if (name == 'packTest') {
                 new File(dir, 'resourcepacks').deleteDir()
             }

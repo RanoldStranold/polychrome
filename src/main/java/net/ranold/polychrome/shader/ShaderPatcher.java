@@ -35,7 +35,10 @@ public final class ShaderPatcher {
         // inlined: sodium's #import only reads its own loader's classpath
         String patched = source.replace(SODIUM_IMPORT, SODIUM_IMPORT + "\n#define POLYCHROME\n" + include());
         patched = patched.replace(SODIUM_LIGHT,
-                "v_Color = _vert_color * cl_tint(u_LightTex, _vert_tex_light_coord, texture(u_LightTex, _vert_tex_light_coord), position);");
+                """
+                v_Color = _vert_color * texture(u_LightTex, _vert_tex_light_coord);
+                    if ((_material_params & 0x80u) == 0u)  // not lava, see MixinSodiumFluidRenderer
+                    v_Color = _vert_color * cl_tint(u_LightTex, _vert_tex_light_coord, texture(u_LightTex, _vert_tex_light_coord), position);""");
         Polychrome.LOGGER.info("Colored Sodium terrain shader");
         sodiumTerrainColored = true;
         LightVolume.programsChanged();

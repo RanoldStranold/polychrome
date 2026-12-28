@@ -25,9 +25,14 @@ public final class DhCompat {
     private static final String VERT = "assets/distanthorizons/shaders/terrain/gl/vert.vert";
     private static final String FRAG = "assets/distanthorizons/shaders/terrain/gl/frag.frag";
 
-    // checked against dh 3.4.1. GLSL names are swapped there: "skyLight" is the block light (lightmap U)
+    // checked against dh 3.4.1 and 3.5.0. GLSL names are swapped there: "skyLight" is the block light (lightmap U)
     private static final String VERT_OUT = "out float vertexYPos;";
     private static final String VERT_LIGHT = "float blockLight = (mod(float(lights), 16.0)+0.5) / 16.0;";
+    // EDhApiBlockMaterial.LAVA: counts as block light 0 for the tint, it keeps its own look like near terrain
+    private static final int LAVA = 6;
+    // where its block material is: 3.5.0 reads whole vertices from a texture (terrain_decode.glsl), before it was an attribute
+    private static final String DECODED = "DhVertex vertex = ";
+    private static final String MATERIAL_DECODED = "vertex.material", MATERIAL_ATTRIBUTE = "irisData.x";
     private static final String FRAG_VERSION = "#version 330";
     private static final String FRAG_OUT = "out vec4 fragColor;";
     private static final String FRAG_START = "fragColor = vertexColor;";
@@ -59,8 +64,9 @@ public final class DhCompat {
                 Polychrome.LOGGER.warn("Distant Horizons' terrain vertex shader changed; distant terrain keeps white light");
                 return source;
             }
+            String material = source.contains(DECODED) ? MATERIAL_DECODED : MATERIAL_ATTRIBUTE;
             String patched = source.replace(VERT_OUT, VERT_OUT + "\nout vec2 cl_dhLight;\nout vec3 cl_dhPos;")
-                    .replace(VERT_LIGHT, VERT_LIGHT + "\n    cl_dhLight = vec2(skyLight, blockLight);\n    cl_dhPos = vertexWorldPos;");
+                    .replace(VERT_LIGHT, VERT_LIGHT + "\n    cl_dhLight = vec2(" + material + " == " + LAVA + "u ? 0.0 : skyLight, blockLight);\n    cl_dhPos = vertexWorldPos;");
             vertPatched = compiles(GL20C.GL_VERTEX_SHADER, patched, "vertex");
             return vertPatched ? patched : source;
         }

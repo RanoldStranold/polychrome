@@ -9,27 +9,25 @@
 // GLSL 330 core (sodium terrain): plain uniforms set by name, must match LightVolume.bind
 uniform ivec4 CL_Camera;  // xyz camera block, w 1 if colored light is on
 uniform vec4 CL_Params;  // xyz camera pos - block pos, w saturation
+uniform ivec4 CL_Window;  // x radius in sections, y x/z page bits, z lowest section y, w sections high
 uniform isamplerBuffer CL_Pages;
 uniform usamplerBuffer CL_Cells;
 
-// one cell = 2x2x2 blocks: hue in the low 24 bits, which of its blocks are lit in the top 8. 0 = none
-uint cl_cell(ivec3 coarse, ivec3 cameraSection) {
-    ivec3 section = coarse >> 3;
-    ivec3 d = abs(section - cameraSection);
-    if (d.x > 15 || d.y > 15 || d.z > 15) {
-        return 0u;
+// one cell = 2x2x2 blocks: hue in the low 24 bits, which of its blocks are lit in the top 8. 0 = none.
+// first cell of a section in CL_Cells, below 0 outside the window or without color
+int cl_section(ivec3 section, ivec3 cameraSection) {
+    ivec2 d = abs(section.xz - cameraSection.xz);
+    int y = section.y - CL_Window.z;
+    if (d.x > CL_Window.x || d.y > CL_Window.x || y < 0 || y >= CL_Window.w) {
+        return -1;
     }
-    int page = (section.x & 31) | ((section.z & 31) << 5) | ((section.y & 31) << 10);
-    int slot = texelFetch(CL_Pages, page).r;
-    if (slot < 0) {
-        return 0u;
-    }
-    ivec3 local = coarse & 7;
-    return texelFetch(CL_Cells, (slot << 9) | (local.y << 6) | (local.z << 3) | local.x).r;
+    int mask = (1 << CL_Window.y) - 1;
+    int page = (section.x & mask) | ((section.z & mask) << CL_Window.y) | (y << (2 * CL_Window.y));
+    return texelFetch(CL_Pages, page).r << 9;
 }
 
-// trilinear over the 8 blocks around it, unlit ones (walls, other side of a wall) add nothing, each lit
-// block takes its cell's hue. camera relative for precision
+// trilinear over the 8 blocks around it, unlit ones add nothing. camera relative for precision.
+// all cells fetched together, dont chain the fetches
 vec3 cl_hue(vec3 cameraRelative) {
     ivec3 cameraBlock = CL_Camera.xyz;
     vec3 s = cameraRelative + CL_Params.xyz - 0.5;
@@ -38,16 +36,38 @@ vec3 cl_hue(vec3 cameraRelative) {
     ivec3 block = ivec3(base) + cameraBlock;
     ivec3 cameraSection = cameraBlock >> 4;
 
+    ivec3 c0 = block >> 1, c1 = (block + 1) >> 1;
+    ivec3 s0 = c0 >> 3, s1 = c1 >> 3;
+    ivec3 l0 = (c0 & 7) << ivec3(0, 6, 3), l1 = (c1 & 7) << ivec3(0, 6, 3);
+    uint cells[8];
+    if (s0 == s1) {
+        int at = cl_section(s0, cameraSection);
+        if (at < 0) {
+            return vec3(1.0);
+        }
+        for (int i = 0; i < 8; i++) {
+            ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+            ivec3 l = l0 + (l1 - l0) * o;
+            cells[i] = texelFetch(CL_Cells, at | l.x | l.y | l.z).r;
+        }
+    } else {
+        for (int i = 0; i < 8; i++) {
+            ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+            ivec3 l = l0 + (l1 - l0) * o;
+            int at = cl_section(s0 + (s1 - s0) * o, cameraSection);
+            cells[i] = at < 0 ? 0u : texelFetch(CL_Cells, at | l.x | l.y | l.z).r;
+        }
+    }
+
     vec3 sum = vec3(0.0);
     for (int i = 0; i < 8; i++) {
         ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
         ivec3 b = block + o;
-        uint bits = cl_cell(b >> 1, cameraSection);
+        uint bits = cells[i];
         int bit = (b.x & 1) | ((b.y & 1) << 1) | ((b.z & 1) << 2);
-        if (((bits >> (24 + bit)) & 1u) != 0u) {
-            vec3 w = mix(vec3(1.0) - f, f, vec3(o));
-            sum += (w.x * w.y * w.z) * vec3(float((bits >> 16u) & 255u), float((bits >> 8u) & 255u), float(bits & 255u));
-        }
+        float lit = float((bits >> (24 + bit)) & 1u);
+        vec3 w = mix(vec3(1.0) - f, f, vec3(o));
+        sum += (w.x * w.y * w.z * lit) * vec3(float((bits >> 16u) & 255u), float((bits >> 8u) & 255u), float(bits & 255u));
     }
 
     float peak = max(sum.r, max(sum.g, sum.b));
@@ -59,10 +79,11 @@ vec3 cl_hue(vec3 cameraRelative) {
 
 // lit = lightmap sample. only what block light adds over sky light gets recolored, never brighter than lit
 vec4 cl_tint(sampler2D lightMap, vec2 lightCoord, vec4 lit, vec3 cameraRelative) {
-    if (CL_Camera.w == 0) {
+    // no block light at this vertex (lightmap column 0): lit is sky light only, nothing to recolor
+    if (lightCoord.x < 8.5 / 256.0 || CL_Camera.w == 0) {
         return lit;
     }
-    // sources own blocks have no color on the GPU (HueField.pack) so lava doesnt tint itself
+    // full-cube sources' own blocks have no color on the GPU (HueField.pack), so glowstone doesnt tint itself
     vec3 tint = mix(vec3(1.0), cl_hue(cameraRelative), CL_Params.w);
     vec3 skyOnly = min(texture(lightMap, vec2(0.5 / 16.0, lightCoord.y)).rgb, lit.rgb);
     return vec4(skyOnly + (lit.rgb - skyOnly) * tint, lit.a);

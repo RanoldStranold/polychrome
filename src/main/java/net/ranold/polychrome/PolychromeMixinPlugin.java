@@ -50,10 +50,14 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
             return mixins;
         }
         mixins.add("MixinSodiumConfigBuilder");
+        mixins.add("MixinSodiumFluidRenderer");
         boolean sync = sodiumHasMeshSyncTargets();
         MeshSync.supported(sync);
         if (sync) {
             mixins.add("MixinSodiumRenderSectionManager");
+        }
+        if (sodiumHasChunkGateTargets()) {
+            mixins.add("MixinSodiumChunkGate");
         }
         mixins.add("MixinVanillaShaderSource");
         mixins.add("MixinGameRendererLevel");
@@ -63,6 +67,7 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
         }
         if (LoadingModList.get().getModFileById("distanthorizons") != null) {
             mixins.add("MixinDhShader");
+            mixins.add("MixinDhLodDataBuilder");
         }
         if (SABLE) {
             mixins.add("MixinSableChunkedRenderData");
@@ -119,6 +124,15 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
                 && hasMethod(loader, section, "getChunkY", "()I")
                 && hasMethod(loader, section, "getChunkZ", "()I")
                 && hasField(loader, SODIUM + "compile/BuilderTaskOutput", "submitTime", "I");
+    }
+
+    // all or none, see MixinSodiumChunkGate
+    private static boolean sodiumHasChunkGateTargets() {
+        ClassLoader loader = PolychromeMixinPlugin.class.getClassLoader();
+        String manager = SODIUM + "RenderSectionManager";
+        return hasMethod(loader, manager, "onChunkAdded", "(II)V")
+                && hasMethod(loader, manager, "onChunkRemoved", "(II)V")
+                && hasMethod(loader, manager, "beforeSectionUpdates", "()V");
     }
 
     private static @Nullable ClassNode read(ClassLoader loader, String owner) {
