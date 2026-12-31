@@ -99,6 +99,11 @@ public final class ChunkGate {
 
     public static void unloaded(long key) {
         READY.remove(key);
+        dropped(key);
+    }
+
+    // nobody asks for it any more (sodium lets go of a chunk when a neighbor unloads): the wait starts over next time
+    public static void dropped(long key) {
         SOLVED.remove(key);
         if (WAITING.remove(key) != WAITING.defaultReturnValue() && Polychrome.worker() != null) {
             Polychrome.worker().unwatch(key);
