@@ -45,6 +45,39 @@ public final class ShaderPatcher {
         return patched;
     }
 
+    private static final String NVIDIUM_BEFORE = "vec4 sampleLight(vec2 uv) {";
+    private static final String NVIDIUM_LIGHT = "tint *= sampleLight(decodeLightUV(V));";
+
+    // last load of each acedium terrain mesh shader matched, for the feature check
+    public static volatile boolean nvidiumSolidColored, nvidiumTranslucentColored;
+
+    // acedium draws terrain with its own mesh shaders and keeps sodium's material bits. pos is region relative there
+    public static String patchNvidium(ResourceLocation name, String source) {
+        boolean solid = name.getPath().equals("terrain/mesh.glsl");
+        if (!name.getNamespace().equals("nvidium") || !solid && !name.getPath().equals("terrain/translucent/mesh.glsl")) {
+            return source;
+        }
+        boolean matches = count(source, NVIDIUM_BEFORE) == 1 && count(source, NVIDIUM_LIGHT) == 1 && count(source, "vec3 pos = decodeVertexPosition(V)") == 1;
+        if (solid) {
+            nvidiumSolidColored = matches;
+        } else {
+            nvidiumTranslucentColored = matches;
+        }
+        if (!matches) {
+            Polychrome.LOGGER.warn("Not coloring Acedium terrain: shader {} no longer matches", name);
+            return source;
+        }
+        String patched = source.replace(NVIDIUM_BEFORE, "#define POLYCHROME\n" + include() + "\n" + NVIDIUM_BEFORE).replace(NVIDIUM_LIGHT,
+                """
+                vec4 cl_lit = sampleLight(decodeLightUV(V));
+                    if ((decodeVertexMaterial(V) & 0x80u) == 0u)  // not lava, see MixinSodiumFluidRenderer
+                    cl_lit = cl_tint(tex_light, decodeLightUV(V), cl_lit, pos + subchunkOffset.xyz);
+                    tint *= cl_lit;""");
+        Polychrome.LOGGER.info("Colored Acedium shader {}", name.getPath());
+        LightVolume.programsChanged();
+        return patched;
+    }
+
     private static final String TEXEL = "texelFetch(Sampler2, UV2 / 16, 0)";
     private static final String SAMPLE = "minecraft_sample_lightmap(Sampler2, UV2)";
     private static final String VANILLA = """

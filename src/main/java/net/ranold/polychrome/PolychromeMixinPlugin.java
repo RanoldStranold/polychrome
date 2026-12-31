@@ -69,6 +69,10 @@ public final class PolychromeMixinPlugin implements IMixinConfigPlugin {
             mixins.add("MixinDhShader");
             mixins.add("MixinDhLodDataBuilder");
         }
+        if (LoadingModList.get().getModFileById("acedium") != null || LoadingModList.get().getModFileById("nvidium") != null) {
+            mixins.add("MixinNvidiumShaderLoader");
+            mixins.add("MixinNvidiumShader");
+        }
         if (SABLE) {
             mixins.add("MixinSableChunkedRenderData");
             mixins.add("MixinShipRenderSection");
