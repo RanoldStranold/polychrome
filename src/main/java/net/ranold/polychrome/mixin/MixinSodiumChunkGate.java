@@ -36,6 +36,7 @@ public abstract class MixinSodiumChunkGate {
     @Inject(method = "onChunkRemoved(II)V", at = @At("HEAD"), cancellable = true)
     private void polychrome$dropped(int x, int z, CallbackInfo ci) {
         if (this.polychrome$waiting.remove(ChunkPos.pack(x, z))) {
+            ChunkGate.dropped(ChunkPos.pack(x, z));
             ci.cancel();
         }
     }
